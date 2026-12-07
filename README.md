@@ -1,6 +1,8 @@
 # AniSentinel
 
-Aktueller Diagnose-/Teststand: **v0.25.16 (Build 22, versionCode 68)**. „Heiß erwartete Titel“ zeigt reale, noch nicht gestartete Anime nach AniList-Popularity, bietet dynamische Saisonfilter und führt zu einer eigenen Future-Detailseite. Titelbezogene Anime2You-Meldungen werden automatisch aktualisiert und auf Trailer/Teaser, Starttermine, Verschiebungen, Disc-Releases sowie Anbieter-/Lizenzmeldungen derselben Staffel begrenzt. Die vier Einstellungsbereiche Kalender, Sync & Backup, Datenschutz und Anbieter bleiben funktionsfähig.
+Aktueller Debug-Build: **v0.25.28 (VersionCode 80)**. AniWorld V2 liefert Kalendertermine, das Freigabesignal für einzelne Sprachspuren und Terminverschiebungen über den aktuellen FAQ-Beitrag. [APK auf GitHub](https://github.com/schmitt627235-prog/AniSentinel/releases/tag/v0.25.28-aniworld-v2) · [Release Notes](RELEASE_NOTES_0.25.28.md)
+
+„Heiß erwartete Titel“ zeigt reale, noch nicht gestartete Anime nach AniList-Popularity, bietet dynamische Saisonfilter und führt zu einer eigenen Future-Detailseite. Titelbezogene Anime2You-Meldungen werden automatisch aktualisiert und auf Trailer/Teaser, Starttermine, Verschiebungen, Disc-Releases sowie Anbieter-/Lizenzmeldungen derselben Staffel begrenzt. Die vier Einstellungsbereiche Kalender, Sync & Backup, Datenschutz und Anbieter bleiben funktionsfähig.
 
 AKIBA PASS wird für von JustWatch zugeordnete Titel über öffentliche Produktseiten geprüft; bestätigte kaufbare Staffeln und Episoden erhalten Anbieterlinks. Apple TV wird über eine eindeutige JustWatch-DE-Anbieterreferenz zugeordnet. Staffeln und Folgen stammen aus der öffentlichen Apple-TV-Ansicht und ihren nachgeladenen Metadatenseiten. Solche Katalogeinträge sind **keine bestätigte Abspiel- oder Apple-TV+-Abo-Verfügbarkeit**. Nicht bei Apple gelistete Folgen werden weder aus AniWorld noch aus JustWatch ergänzt. Ein unvollständiger Abruf ersetzt keinen vollständigeren bestätigten Katalog. Der Debug-Signaturschlüssel bleibt ausschließlich lokal außerhalb des Repositories.
 
@@ -102,7 +104,7 @@ Das ist kein Versprechen, dass keinerlei Netzwerkdaten übertragen werden: Bei e
 
 Kurze Einzelverschiebungen gelten nur für die konkret betroffene Folge. Bei einer Pause von mindestens zwei Wochen oder unbekannter Wiederaufnahme wird der alte Wochenrhythmus nicht fortgeschrieben. Ein neuer Sendetag beziehungsweise eine neue Uhrzeit wird erst aus einem realen Quelltermin nach der Pause übernommen.
 
-AniSentinel überwacht die veröffentlichte AniWorld-Seite [Animeverschiebungen](https://aniworld.to/support/frage/anime-verschiebungen). Aktuelle Meldungen erscheinen dauerhaft aus Room unter „Entdecken & Mehr → Verschiebungen“ mit interner Detailansicht und einem getrennten Link zur Originalmeldung.
+AniSentinel ermittelt den aktuellen Beitrag „Animeverschiebungen“ über die [AniWorld-Startseite](https://aniworld.to/) und übernimmt dort auch Datumsangaben mit explizitem Jahr. Aktuelle Meldungen erscheinen dauerhaft aus Room unter „Entdecken & Mehr → Verschiebungen“ mit interner Detailansicht und einem getrennten Link zur Originalmeldung.
 
 Wenn Titel, Staffel, Episode und deutsche Sprachfassung eindeutig zu einem vorhandenen Release passen, erscheint der Zustand zusätzlich direkt im Kalender, bei Favoriten, auf der Startseite und in der Detailansicht. Der ursprüngliche Termin bleibt nachvollziehbar. Ein belastbarer Ersatztermin wird gespeichert und neu geplant; ohne Ersatztermin werden Due-Alarm, AUTO-Prüfung und Fallback gestoppt.
 
@@ -137,7 +139,7 @@ Automatisch:
 
 ## Kalender und historische Releases
 
-- aktuell und zukünftig: reale deutsche AniWorld-Termine
+- aktuell und zukünftig: deutsche Termine aus dem AniWorld-V2-Kalender, getrennt nach Untertiteln und Synchro
 - vergangene Crunchyroll-Inhalte: anonyme strukturierte Serien-, Staffel- und Episodenmetadaten
 - vergangene ADN-Inhalte: nur eindeutig öffentlich belegte Metadaten
 - historische Einträge bleiben in Room erhalten und lösen niemals Alarme, Watcher oder Benachrichtigungen aus
@@ -149,7 +151,7 @@ Fehlende Termine oder Sprachfassungen werden nicht geraten. Ein japanischer Auss
 
 | Quelle | Tatsächliche Rolle |
 |---|---|
-| [AniWorld](https://aniworld.to/animes) | aktuelle/kommende deutsche Termine, Verschiebungen, letzter technischer Fallback |
+| [AniWorld-Kalender](https://aniworld.to/animekalender) | Kalender-JSON für deutsche Termine und Freigabesignale, Verschiebungen aus dem aktuellen FAQ-Beitrag |
 | [Crunchyroll Deutschland](https://www.crunchyroll.com/de/videos/new) | anonyme Katalog-, Serien-, Staffel- und Episodenmetadaten; direkte Prüfung und Historie |
 | [Netflix Deutschland](https://www.netflix.com/de/) | öffentliche Titelseite nach JustWatch-Auflösung; konkrete Episode nur bei belastbarer Sprach-/Verfügbarkeitsevidenz |
 | [Disney+ Deutschland](https://www.disneyplus.com/de-de) | öffentliche Entity-, Staffel- und Episodenmetadaten nach JustWatch-Auflösung |
@@ -170,17 +172,19 @@ AniSearch- und ältere AnimeRadar-Komponenten sind als gekapselte Entwicklungs- 
 
 Voraussetzungen:
 
-- Android Studio mit JDK 17
-- Android SDK 35
+- JDK 17 für Gradle 8.9
+- Android SDK 35 und Android SDK Build-Tools 35.0.0
 - Android-Gerät oder Emulator ab Android 8.0 (API 26)
 
 Windows PowerShell:
 
 ```powershell
-$env:JAVA_HOME = 'C:\Program Files\Android\Android Studio\jbr'
+$env:JAVA_HOME = 'C:\Pfad\zum\JDK-17'
 $env:ANDROID_HOME = "$env:LOCALAPPDATA\Android\Sdk"
 .\gradlew.bat testDebugUnitTest assembleDebug
 ```
+
+Die veröffentlichte APK ist mit einem neuen Debug-Schlüssel signiert. Bei einer Installation mit der alten Signatur zuerst ein App-Backup erstellen, dann die alte App deinstallieren, die neue APK installieren und das Backup wiederherstellen.
 
 Die Debug-APK liegt anschließend unter `app/build/outputs/apk/debug/app-debug.apk`. Für ein verbundenes, autorisiertes Gerät:
 
@@ -199,7 +203,7 @@ Die Debug-APK liegt anschließend unter `app/build/outputs/apk/debug/app-debug.a
 
 ## Diagnose- und Teststatus
 
-Version `0.24.8` trennt historische Favoritenklassifizierung und schedulbare Releases. Version `0.24.7` behob zuvor den vollständigen Provider-/Fallback-Lebenszyklus. Der generische Crunchyroll-Datenweg wurde auf einem realen Gerät zusätzlich mit einem zuvor nicht vorgegebenen Titel validiert. Die App bleibt ausdrücklich eine Diagnoseversion; eine dauerhafte öffentliche Verwendung inoffizieller Datenwege muss vor einer Produktveröffentlichung gesondert bewertet werden.
+Für v0.25.28 bestanden alle 22 gezielten AniWorld-Tests für Kalender, Episoden-Fallback und Terminverschiebungen. Der Debug-Build wurde auf einem Android-Gerät installiert und erfolgreich gestartet.
 
 ## Bekannte Einschränkungen
 

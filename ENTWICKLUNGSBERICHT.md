@@ -6,6 +6,22 @@ README.md, CHANGELOG.md und SOURCES.md bleiben als eigenständige Projektdokumen
 
 ---
 
+## AniSentinel v0.25.28 – AniWorld V2 (7. Dezember 2026)
+
+### Anlass und Umsetzung
+
+- Nach der Umstellung auf AniWorld V2 fand der alte HTML-Parser keine Kalendereinträge mehr. Die neue Integration liest die JSON-Antwort, aus der AniWorld seine Kalenderansicht aufbaut.
+- Kalenderimport und Verfügbarkeits-Fallback lesen deutsche Untertitel und deutsche Synchro getrennt. Der Fallback gleicht Serie, Staffel, Episode und Sprachspur ab und nutzt das Freigabesignal der passenden Episode. Aus einer geplanten Kalenderzeit leitet er keine tatsächliche Freigabezeit ab.
+- Terminverschiebungen werden aus dem aktuellen FAQ-Beitrag gelesen, den AniSentinel auf der Startseite findet. Der Parser übernimmt Jahresangaben, wenn sie im Beitrag stehen.
+
+### Validierung und Veröffentlichung
+
+- Alle 22 gezielten AniWorld-Tests bestanden. Der Debug-Build mit VersionCode 80 wurde auf einem Android-Gerät installiert und erfolgreich gestartet.
+- APK und SHA-256-Prüfsumme sind im GitHub-Release verfügbar. App-Quellen und Regressionstests liegen in `main`. [GitHub-Release](https://github.com/schmitt627235-prog/AniSentinel/releases/tag/v0.25.28-aniworld-v2) · [Quellstand](https://github.com/schmitt627235-prog/AniSentinel/tree/710770877fd1ae05c2199761c23a024b728f2133)
+- Für diesen Debug-Build wurde ein neuer Signaturschlüssel verwendet. Der Installationshinweis steht in den [Release Notes](RELEASE_NOTES_0.25.28.md).
+
+---
+
 ## AniSentinel v0.25.16 Build 21 – AKIBA PASS und Apple-TV-Grenze
 
 ### Anlass und Umsetzung
@@ -18,7 +34,7 @@ README.md, CHANGELOG.md und SOURCES.md bleiben als eigenständige Projektdokumen
 ### Validierung und Veröffentlichung
 
 - Acht gezielte AKIBA-PASS-Unit-Tests und ein manueller Android-Room-Instrumentierungstest für Migration 28→29 bestanden. Öffentliche AKIBA-PASS-Seiten wurden als Einzelsnapshots geprüft; die Parser unterscheiden buchbar von nur gelistet.
-- Debug-APK erfolgreich gebaut und mit dem dauerhaft lokal gesicherten Debug-Schlüssel signiert. Die Updateinstallation per `adb install -r` und der App-Start auf `R3CX4056Q8L` waren erfolgreich. Bei der vorherigen, ausdrücklich genehmigten Neuinstallation gingen die damaligen App-Daten verloren; das vom Nutzer erstellte Backup wird von ihm selbst wiederhergestellt.
+- Debug-APK erfolgreich gebaut und mit dem dauerhaft lokal gesicherten Debug-Schlüssel signiert. Die Updateinstallation per `adb install -r` und der App-Start auf dem Testgerät waren erfolgreich. Bei der vorherigen, ausdrücklich genehmigten Neuinstallation gingen die damaligen App-Daten verloren; das vom Nutzer erstellte Backup wird von ihm selbst wiederhergestellt.
 - Für Build 21 wird der Versionscode 67 verwendet. Der Signaturschlüssel liegt außerhalb des Repositories und wird nicht hochgeladen. Apple TV ist ausdrücklich noch nicht fertig; kein Teilstatus wird als volle Episodenabdeckung dargestellt.
 
 ---
@@ -46,7 +62,7 @@ README.md, CHANGELOG.md und SOURCES.md bleiben als eigenständige Projektdokumen
 - Gezielter Testlauf `Anime2YouNewsParserTest`: bestanden.
 - Abgedeckte Regressionen: Witch Hat Atelier Staffel 2 gegen Beiträge zur ersten Staffel, Trailer/Teaser, Anbieter-/Lizenzmeldungen, Kooperationen, Autoren-Aussagen, Disc-Signale und exakter Staffelabgleich.
 - `assembleDebug`: erfolgreich.
-- ADB-Gerät `R3CX4056Q8L`: als `device` erkannt.
+- Testgerät über ADB erkannt.
 - Der zuvor inhaltlich identische Stand wurde erfolgreich per `adb install -r` installiert und gestartet. Nach der Versionscode-Anhebung auf Build 19 lehnte Android die abschließende Updateinstallation wegen einer abweichenden lokalen Debug-Signatur mit `INSTALL_FAILED_UPDATE_INCOMPATIBLE` ab.
 - Es wurde bewusst weder deinstalliert noch wurden App-Daten gelöscht. Die Build-19-APK bleibt für eine Neuinstallation verwendbar; für ein datenerhaltendes Update ist derselbe Signaturschlüssel wie bei der installierten Debug-App erforderlich.
 
@@ -348,7 +364,7 @@ Der reale Gerätezustand enthält weiterhin ältere Zeilen, aber die UI zeigt nu
 
 ## Gerätevalidierung
 
-- Gerät: `R3CX4056Q8L`
+- Gerät: Android-Testgerät
 - Installierte Version: `0.25.14` (`versionCode 60`).
 - Wegen wechselndem Debug-Schlüssel wurden App-Daten vor Neuinstallation lokal gesichert, geprüft und anschließend wiederhergestellt.
 - Wiederhergestellter Bestand vor App-Start: 37 aktive Favoriten, 295 Anime, 3632 Releases.
@@ -458,7 +474,7 @@ Der Releasezustand wurde quellen-, staffel-, episoden- und sprachsicher gemacht.
 - 330 Unit-/Robolectric-Tests: 330 erfolgreich, 0 Fehler.
 - `testDebugUnitTest`: erfolgreich.
 - `assembleDebug`: erfolgreich.
-- Installation über ADB auf Gerät `R3CX4056Q8L`: erfolgreich.
+- Installation über ADB auf dem Testgerät: erfolgreich.
 - Installierte Version: `0.25.13`, Build 59.
 - Geräteprüfung Bookworm: S3E20-Verschiebung, S3E19 letzter Sub-Release und nur drei Staffeln korrekt.
 - Nutzerabnahme Slime-Sprachtrennung und Verschiebungsdarstellung: erteilt.
@@ -485,7 +501,7 @@ Nicht veröffentlicht werden lokale Room-Datenbanken, WAL/SHM-Dateien, ADB-Dumps
 - Build: `assembleDebug` erfolgreich
 - Tests: 330 erfolgreich, 0 Fehler, 0 Abbrüche
 - APK-Installation: erfolgreich
-- ADB-Gerät: R3CX4056Q8L
+- Android-Testgerät per ADB verbunden
 - Geräteversion bestätigt: 0.25.13 (59)
 - Nutzerabnahme: erteilt
 
@@ -559,7 +575,7 @@ Im Gerätebetrieb waren Releasefortschritt, Verschiebungen und Providerhistorie 
 
 ## Reale Gerätediagnose
 
-Gerät: Samsung SM-S928B, ADB-ID R3CX4056Q8L.
+Gerät: Samsung SM-S928B.
 
 Vor der Korrektur:
 
@@ -864,7 +880,7 @@ Die vorhandenen Compilerhinweise betreffen bekannte Deprecated-APIs und eine bes
 
 ## 10. Geräteprüfung
 
-Gerät: Samsung SM-S928B, ADB-ID `R3CX4056Q8L`.
+Gerät: Samsung SM-S928B.
 
 - Installation mit `adb install -r`, daher kein Löschen vorhandener App-Daten;
 - Installation erfolgreich;
@@ -935,7 +951,7 @@ Datum: 21.08.2026
 
 ## Geräteprüfung
 
-- Gerät: Samsung SM-S928B (`R3CX4056Q8L`)
+- Gerät: Samsung SM-S928B
 - Installation: `adb install -r`
 - Ergebnis: `Success`
 - installierte Version: `0.25.8` / Code 54
@@ -2659,7 +2675,7 @@ Der vom Nutzer gemeldete Navigationsfehler wurde behoben: Beim Öffnen von Einst
 
 - Gerät: Samsung SM-S928B (Galaxy S24 Ultra)
 - Android: 16
-- ADB-Serienkennung: `R3CX4056Q8L`
+- Verbindung über ADB
 - APK installiert: erfolgreich (`adb install -r`)
 - Build: `BUILD SUCCESSFUL`
 - lokale Unit-/Room-Tests: 84, davon 0 Fehler und 0 Fehlschläge

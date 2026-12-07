@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.25.28 (VersionCode 80) · 7. Dezember 2026
+
+- Kalender auf die JSON-Schnittstelle von AniWorld V2 umgestellt. Deutsche Untertitel und deutsche Synchro bleiben getrennte Einträge.
+- Der AniWorld-Fallback prüft Staffel, Episode und Sprachspur anhand des Freigabesignals. Die geplante Uhrzeit wird nicht als tatsächliche Freigabezeit gespeichert.
+- Der Abruf von Terminverschiebungen findet den aktuellen FAQ-Beitrag über die AniWorld-Startseite und verarbeitet Datumsangaben mit explizitem Jahr.
+- Die Debug-APK ist mit einem neuen Schlüssel signiert. Älter signierte Installationen benötigen für diesen Wechsel eine Neuinstallation nach vorherigem App-Backup.
+
 ## 0.25.16 Build 22 (versionCode 68)
 
 - Conan: Beide Crunchyroll-Kataloge und der bestätigte Apple-TV-Katalog bleiben intern getrennt, erscheinen aber in der normalen Provider- und Staffelnavigation ohne technische Katalog-IDs.
