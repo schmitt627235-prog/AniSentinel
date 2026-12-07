@@ -10,6 +10,7 @@ import de.anisentinel.app.data.local.ReleasePostponementEntity
 import de.anisentinel.app.data.local.ReleaseSourceReferenceEntity
 import java.io.File
 import java.net.HttpURLConnection
+import java.net.URI
 import java.net.URL
 import java.security.MessageDigest
 import java.time.Clock
@@ -26,6 +27,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.jsoup.Jsoup
+import org.json.JSONObject
 
 data class AniWorldCalendarEntry(
     val title: String,
@@ -73,10 +75,82 @@ internal fun aniWorldLanguageMatches(changeType: String?, releaseLanguage: Strin
         else -> false
     }
 
+internal fun aniWorldAnimeSlug(href: String): String? {
+    val uri = runCatching { URI(AniWorldCalendarParser.CALENDAR_URL).resolve(href) }.getOrNull()
+        ?: return null
+    if (uri.scheme != "https" || !uri.host.equals("aniworld.to", ignoreCase = true)) return null
+    val path = uri.path ?: return null
+    if (!path.startsWith("/anime/")) return null
+    return path.removePrefix("/anime/").removePrefix("stream/").substringBefore('/')
+        .takeIf { it.matches(Regex("[a-z0-9][a-z0-9-]*")) && it != "stream" }
+}
+
+internal data class AniWorldV2CalendarCard(
+    val date: LocalDate,
+    val title: String,
+    val slug: String,
+    val season: Int,
+    val episode: Int,
+    val time: LocalTime,
+    val language: String,
+    val coverUrl: String?,
+    val url: String,
+    val released: Boolean
+)
+
+internal fun parseAniWorldV2Calendar(json: String): List<AniWorldV2CalendarCard> {
+    val schedule = JSONObject(json)
+    return schedule.keys().asSequence().flatMap { day ->
+        val date = runCatching { LocalDate.parse(day) }.getOrNull()
+        val entries = schedule.optJSONArray(day)
+        if (date == null || entries == null) return@flatMap emptySequence()
+        (0 until entries.length()).asSequence().mapNotNull { index ->
+            val entry = entries.optJSONObject(index) ?: return@mapNotNull null
+            val title = entry.optString("title").trim().takeIf(String::isNotBlank) ?: return@mapNotNull null
+            val href = entry.optString("url")
+            val slug = aniWorldAnimeSlug(href) ?: return@mapNotNull null
+            val season = entry.optInt("season", -1).takeIf { it >= 0 } ?: return@mapNotNull null
+            val episode = entry.optInt("episode").takeIf { it > 0 } ?: return@mapNotNull null
+            val time = runCatching { LocalTime.parse(entry.optString("time")) }
+                .getOrNull() ?: return@mapNotNull null
+            val language = when {
+                entry.optString("subtitle_lang") == "de" -> "GER_SUB"
+                entry.isNull("subtitle_lang") && entry.optString("audio_lang") == "de" -> "GER_DUB"
+                else -> return@mapNotNull null
+            }
+            val base = URI(AniWorldCalendarParser.CALENDAR_URL)
+            val coverUrl = runCatching { base.resolve(entry.optString("cover_url")).toString() }
+                .getOrNull()?.takeIf { it.startsWith("https://aniworld.to/media/images/") }
+            val url = base.resolve(href)
+            val released = entry.optBoolean("released") &&
+                url.path == "/anime/$slug/staffel-$season/episode-$episode"
+            AniWorldV2CalendarCard(date, title, slug, season, episode, time, language, coverUrl, url.toString(), released)
+        }
+    }.toList()
+}
+
 class AniWorldCalendarParser {
     fun parse(html: String, fetchedAt: Instant, zoneId: ZoneId): List<AniWorldCalendarEntry> {
-        val document = Jsoup.parse(html, CALENDAR_URL)
-        val parsed = document.select("section.calendarList").flatMap { section ->
+
+        val parsed = if (html.trimStart().startsWith("{")) {
+            parseAniWorldV2Calendar(html).map { card ->
+                val listed = card.date.atTime(card.time).atZone(zoneId).toInstant()
+                AniWorldCalendarEntry(
+                    title = card.title,
+                    normalizedTitle = normalizeAnimeTitle(card.title),
+                    seasonNumber = card.season,
+                    episodeNumber = card.episode,
+                    listedAt = listed,
+                    releaseAt = listed.minusSeconds(10 * 60L),
+                    originalTimeWasEndOfDayMarker = card.time == LocalTime.of(23, 59),
+                    releaseLanguage = card.language,
+                    externalId = card.slug,
+                    coverUrl = card.coverUrl,
+                    sourceUrl = CALENDAR_URL,
+                    fetchedAt = fetchedAt
+                )
+            }
+        } else Jsoup.parse(html, CALENDAR_URL).select("section.calendarList").flatMap { section ->
             val dateText = section.selectFirst("h3")?.text().orEmpty()
             val date = DATE.find(dateText)?.value?.let {
                 runCatching { LocalDate.parse(it, DateTimeFormatter.ofPattern("dd.MM.uuuu")) }
@@ -138,6 +212,7 @@ class AniWorldCalendarParser {
 
     companion object {
         const val CALENDAR_URL = "https://aniworld.to/animekalender"
+        internal const val CALENDAR_API_URL = "https://aniworld.to/api/calendar?v=1"
         private val DATE = Regex("\\d{2}\\.\\d{2}\\.\\d{4}")
         private val SEASON_EPISODE = Regex("S(\\d{1,3})E(\\d{1,4})", RegexOption.IGNORE_CASE)
         private val TIME = Regex("(\\d{1,2}):(\\d{2})\\s*Uhr", RegexOption.IGNORE_CASE)
@@ -145,9 +220,15 @@ class AniWorldCalendarParser {
 }
 
 class AniWorldScheduleChangeParser {
-    fun parse(html: String, now: Instant, zoneId: ZoneId): List<AniWorldScheduleChange> {
-        val document = Jsoup.parse(html, CHANGES_URL)
-        val paragraph = document.selectFirst("article.supportFAQArticle p") ?: return emptyList()
+    fun parse(
+        html: String,
+        now: Instant,
+        zoneId: ZoneId,
+        sourceUrl: String = CHANGES_URL
+    ): List<AniWorldScheduleChange> {
+        val document = Jsoup.parse(html, sourceUrl)
+        val v2Body = document.selectFirst(".faq-question > .small")
+        val paragraph = v2Body ?: document.selectFirst("article.supportFAQArticle p") ?: return emptyList()
         val lines = paragraph.html().split(Regex("(?i)<br\\s*/?>"))
             .map { Jsoup.parseBodyFragment(it).text().trim() }
         val evidenceLinks = paragraph.select("a[href]").associateBy({ it.text() }, { it.absUrl("href") })
@@ -165,7 +246,14 @@ class AniWorldScheduleChangeParser {
                         .replace(Regex("\\s*\\[(Sub\\+Dub|Dub\\+Sub|Sub|Dub)]\\s*$", RegexOption.IGNORE_CASE), "").trim()
                     season = null; episode = null
                 }
-                SEASON.find(line) != null -> {
+                SEASON.containsMatchIn(line) -> {
+                    if (v2Body != null && SEASON.find(line.trimStart('•', ' '))?.range?.first == 0) {
+                        val preceding = lines.take(index).lastOrNull(String::isNotBlank).orEmpty()
+                        if (!preceding.startsWith("⚠") && !preceding.startsWith("🚨")) {
+                            title = preceding.takeIf { it.isNotBlank() && !it.startsWith("-") }
+                            titleReleaseType = null
+                        }
+                    }
                     val match = SEASON.find(line)!!
                     season = match.groupValues[1].toIntOrNull()
                     episode = match.groupValues.getOrNull(2)?.toIntOrNull()
@@ -188,7 +276,7 @@ class AniWorldScheduleChangeParser {
                         // the linked evidence says 03.09). Preserve the day and advance the month
                         // until the direction is chronologically plausible.
                         val revised = if (
-                            directionToken != "â–²" && previous != null && parsedRevised != null && parsedRevised < previous
+                            directionToken != "▲" && revisedToken.count(Char::isDigit) == 4 && previous != null && parsedRevised != null && parsedRevised < previous
                         ) generateSequence(parsedRevised) { it.plusMonths(1) }
                             .first { !it.isBefore(previous) }
                         else parsedRevised
@@ -200,7 +288,7 @@ class AniWorldScheduleChangeParser {
                         result += AniWorldScheduleChange(
                             title!!, normalizeAnimeTitle(title!!), season, episode, previous, revised,
                             type, reason, if (directionToken == "▲") "EARLIER" else "DELAYED",
-                            CHANGES_URL, evidence, now, relativeDelayMinutes
+                            sourceUrl, evidence, now, relativeDelayMinutes
                         )
                     }
                 }
@@ -210,9 +298,12 @@ class AniWorldScheduleChangeParser {
     }
 
     private fun resolveDate(value: String, now: Instant, zoneId: ZoneId): LocalDate? {
-        val parts = value.split('.')
+        val parts = value.trimEnd('.').split('.')
         if (parts.size < 2) return null
         val monthDay = runCatching { MonthDay.of(parts[1].toInt(), parts[0].toInt()) }.getOrNull() ?: return null
+        if (parts.size == 3) {
+            return runCatching { LocalDate.of(parts[2].toInt(), monthDay.month, monthDay.dayOfMonth) }.getOrNull()
+        }
         val today = now.atZone(zoneId).toLocalDate()
         return (today.year - 1..today.year + 1).map { monthDay.atYear(it) }
             .minByOrNull { kotlin.math.abs(java.time.temporal.ChronoUnit.DAYS.between(today, it)) }
@@ -222,7 +313,7 @@ class AniWorldScheduleChangeParser {
         const val CHANGES_URL = "https://aniworld.to/support/frage/anime-verschiebungen"
         private val SEASON = Regex("S(\\d{1,3})(?:\\s*E(\\d{1,4}))?", RegexOption.IGNORE_CASE)
         private val CHANGE = Regex(
-            "(\\d{2}\\.\\d{2}\\.?)\\s*([▼▲►])\\s*(\\d{2}\\.\\d{2}\\.?|\\?|vsl\\s+ca\\.?\\s+\\d+\\s*min(?:uten)?\\s+später)",
+            "(\\d{2}\\.\\d{2}(?:\\.\\d{4})?\\.?)\\s*([▼▲►])\\s*(\\d{2}\\.\\d{2}(?:\\.\\d{4})?\\.?|\\?|vsl\\s+ca\\.?\\s+\\d+\\s*min(?:uten)?\\s+später)",
             RegexOption.IGNORE_CASE
         )
     }
@@ -240,7 +331,7 @@ class AniWorldHttpTransport(
 ) {
     private val cache = File(context.cacheDir, "aniworld-html").apply { mkdirs() }
     suspend fun fetch(url: String, forceRefresh: Boolean = false): AniWorldFetchResult {
-        if (url !in ALLOWED_URLS) return AniWorldFetchResult.Failure("ANIWORLD_URL_REJECTED")
+        if (url !in ALLOWED_URLS && !FAQ_URL.matches(url)) return AniWorldFetchResult.Failure("ANIWORLD_URL_REJECTED")
         val file = File(cache, url.hash())
         val cacheLifetimeMillis = if (forceRefresh) 5 * 60 * 1000L else 30 * 60 * 1000L
         if (file.isFile && clock.millis() - file.lastModified() < cacheLifetimeMillis) {
@@ -271,7 +362,7 @@ class AniWorldHttpTransport(
         try {
             connection.connectTimeout = 15_000; connection.readTimeout = 25_000
             connection.setRequestProperty("User-Agent", "AniSentinel-DIAGNOSETEST/0.10.0 (Android; limited public release-calendar check; no login)")
-            connection.setRequestProperty("Accept", "text/html")
+            connection.setRequestProperty("Accept", if (url == AniWorldCalendarParser.CALENDAR_API_URL) "application/json" else "text/html")
             val code = connection.responseCode
             code to (if (code in 200..299) connection.inputStream else connection.errorStream)
                 ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
@@ -280,7 +371,9 @@ class AniWorldHttpTransport(
 
     companion object {
         private val mutex = Mutex()
-        private val ALLOWED_URLS = setOf(AniWorldCalendarParser.CALENDAR_URL, AniWorldScheduleChangeParser.CHANGES_URL)
+        internal const val HOME_URL = "https://aniworld.to/"
+        internal val FAQ_URL = Regex("https://aniworld\\.to/faqs/[0-9]+-animeverschiebungen(?:-[a-z0-9-]+)?")
+        private val ALLOWED_URLS = setOf(HOME_URL, AniWorldCalendarParser.CALENDAR_API_URL, AniWorldScheduleChangeParser.CHANGES_URL)
     }
 }
 
@@ -301,7 +394,7 @@ class AniWorldReleaseRepository(
         // Repair identities produced by the former broad anchor selector even when
         // the network refresh itself is currently unavailable.
         dao.repairMalformedAniWorldEpisodeIdentities()
-        val response = transport.fetch(AniWorldCalendarParser.CALENDAR_URL, forceRefresh)
+        val response = transport.fetch(AniWorldCalendarParser.CALENDAR_API_URL, forceRefresh)
         if (response !is AniWorldFetchResult.Success) return AniWorldSyncResult.Failure((response as AniWorldFetchResult.Failure).diagnostic)
         val all = runCatching { AniWorldCalendarParser().parse(response.html, response.fetchedAt, zoneId) }
             .getOrElse { return AniWorldSyncResult.Failure("ANIWORLD_CALENDAR_PARSE:${it.javaClass.simpleName}") }
@@ -343,9 +436,16 @@ class AniWorldReleaseRepository(
     }
 
     suspend fun syncScheduleChanges(): AniWorldSyncResult {
-        val response = transport.fetch(AniWorldScheduleChangeParser.CHANGES_URL)
+        val home = transport.fetch(AniWorldHttpTransport.HOME_URL)
+        val sourceUrl = (home as? AniWorldFetchResult.Success)?.let {
+            Jsoup.parse(it.html, AniWorldHttpTransport.HOME_URL).select("a[href*=/faqs/]")
+                .firstNotNullOfOrNull { link ->
+                    link.absUrl("href").takeIf { url -> AniWorldHttpTransport.FAQ_URL.matches(url) }
+                }
+        } ?: AniWorldScheduleChangeParser.CHANGES_URL
+        val response = transport.fetch(sourceUrl)
         if (response !is AniWorldFetchResult.Success) return AniWorldSyncResult.Failure((response as AniWorldFetchResult.Failure).diagnostic)
-        val changes = runCatching { AniWorldScheduleChangeParser().parse(response.html, response.fetchedAt, zoneId) }
+        val changes = runCatching { AniWorldScheduleChangeParser().parse(response.html, response.fetchedAt, zoneId, sourceUrl) }
             .getOrElse { return AniWorldSyncResult.Failure("ANIWORLD_CHANGE_PARSE:${it.javaClass.simpleName}") }
         val rows = dao.releaseRowsForSource("ANIWORLD_CALENDAR")
         var applied = 0

@@ -1,6 +1,7 @@
 package de.anisentinel.app.data.provider
 
 import java.net.HttpURLConnection
+import android.util.Log
 import java.net.URL
 import java.net.URLEncoder
 import java.time.Clock
@@ -122,8 +123,14 @@ class CrunchyrollAnonymousCatalogClient(
             Regex("/watch/([A-Z0-9]+)", RegexOption.IGNORE_CASE).find(it)?.groupValues?.getOrNull(1)?.uppercase()
         }
         if (episodeId != null) {
-            val response = transport.get("https://www.crunchyroll.com/content/v2/cms/objects/$episodeId?locale=de-DE")
-            if (response.status in 200..299) firstDataObject(response.body)?.optString("series_id")?.takeIf(String::isNotBlank)?.let { return it }
+            for (locale in listOf("de-DE", "en-US")) {
+                val response = transport.get("https://www.crunchyroll.com/content/v2/cms/objects/$episodeId?locale=$locale")
+                val obj = if (response.status in 200..299) firstDataObject(response.body) else null
+                val resolved = obj?.optString("series_id")?.takeIf(String::isNotBlank)
+                    ?: obj?.optJSONObject("episode_metadata")?.optString("series_id")?.takeIf(String::isNotBlank)
+                Log.i("AniSentinel-CatalogImport", "provider=Crunchyroll watchLookup status=${response.status} locale=$locale resolved=${resolved != null} keys=${obj?.keys()?.asSequence()?.joinToString(",")?.take(120)}")
+                if (resolved != null) return resolved
+            }
         }
         return resolveSeriesAll(title).singleOrNull()
     }

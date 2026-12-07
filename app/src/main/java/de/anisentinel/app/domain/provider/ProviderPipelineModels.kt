@@ -93,6 +93,9 @@ interface JustWatchCatalogSource {
     suspend fun genres(): JustWatchCatalogResult
     suspend fun title(justWatchId: String): JustWatchCatalogResult =
         JustWatchCatalogResult.SourceNotConfigured
+    /** Searches German-market offers with localized and original title labels when supported. */
+    suspend fun searchTitleAliases(query: String, first: Int = 30): JustWatchCatalogResult =
+        search(query = query, contentTypes = setOf("SHOW", "MOVIE"), first = first)
     suspend fun search(
         query: String? = null,
         genreIds: Set<String> = emptySet(),

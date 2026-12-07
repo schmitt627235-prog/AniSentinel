@@ -3,7 +3,6 @@ package de.anisentinel.app.data.release
 import de.anisentinel.app.domain.provider.ProviderEpisodeAvailability
 import de.anisentinel.app.domain.provider.ProviderEpisodeCheckResult
 import java.net.HttpURLConnection
-import java.net.URI
 import java.net.URL
 import java.time.Clock
 import java.time.Instant
@@ -24,11 +23,10 @@ class AniWorldEpisodeFallbackChecker(
         val checkedAt = clock.instant()
         val slug = animePath?.let(::safeAnimeSlug)
             ?: return ProviderEpisodeCheckResult.Failed("ANIWORLD_FALLBACK_URL_MISSING", checkedAt, false)
-        val url = AniWorldCalendarParser.CALENDAR_URL
+        val url = AniWorldCalendarParser.CALENDAR_API_URL
         val page = try { loader(url) } catch (_: Exception) {
             return ProviderEpisodeCheckResult.Failed("ANIWORLD_FALLBACK_FAILED", checkedAt, true)
         }
-        if (page.status == 404) return notFound(url, seasonNumber, episodeNumber, checkedAt)
         if (page.status !in 200..299 || page.html.isBlank()) {
             return ProviderEpisodeCheckResult.Failed("ANIWORLD_FALLBACK_HTTP_${page.status}", checkedAt, page.status >= 500)
         }
@@ -37,29 +35,8 @@ class AniWorldEpisodeFallbackChecker(
         )
     }
 
-    private fun safeAnimeSlug(value: String): String? {
-        val candidate = if (value.startsWith("https://")) value else "https://aniworld.to/anime/stream/${value.trim('/')}"
-        val uri = runCatching { URI(candidate) }.getOrNull() ?: return null
-        if (uri.scheme != "https" || uri.host?.lowercase() != "aniworld.to" || !uri.path.startsWith("/anime/stream/")) return null
-        return uri.path.substringAfter("/anime/stream/").substringBefore('/').takeIf(String::isNotBlank)
-    }
-
-    private fun notFound(url: String, season: Int?, episode: Int, checkedAt: Instant) =
-        ProviderEpisodeCheckResult.Checked(
-            ProviderEpisodeAvailability(
-                providerId = "ANIWORLD_FALLBACK",
-                seasonNumber = season,
-                episodeNumber = episode,
-                episodeFound = false,
-                germanSubAvailable = null,
-                germanDubAvailable = null,
-                availableSince = null,
-                episodeUrl = null,
-                checkedAt = checkedAt,
-                evidenceType = "ANIWORLD_FALLBACK",
-                evidenceUrl = url
-            )
-        )
+    private fun safeAnimeSlug(value: String): String? =
+        aniWorldAnimeSlug(if (value.startsWith("https://")) value else "/anime/${value.trim('/')}")
 
     companion object {
         private suspend fun loadPage(url: String): AniWorldEpisodePage = withContext(Dispatchers.IO) {
@@ -68,7 +45,7 @@ class AniWorldEpisodeFallbackChecker(
                 connection.connectTimeout = 15_000
                 connection.readTimeout = 25_000
                 connection.setRequestProperty("User-Agent", "AniSentinel-DIAGNOSETEST/0.11.0 (public episode metadata fallback; no login)")
-                connection.setRequestProperty("Accept", "text/html")
+                connection.setRequestProperty("Accept", "application/json")
                 val status = connection.responseCode
                 AniWorldEpisodePage(
                     status,
@@ -92,6 +69,25 @@ object AniWorldEpisodePageParser {
         expectedLanguage: String?,
         checkedAt: Instant
     ): ProviderEpisodeCheckResult {
+        if (html.trimStart().startsWith("{")) {
+            val cards = runCatching { parseAniWorldV2Calendar(html) }.getOrElse {
+                return ProviderEpisodeCheckResult.Failed("ANIWORLD_FALLBACK_CALENDAR_PARSE", checkedAt, true)
+            }
+            val matching = cards.filter {
+                it.slug == animeSlug && it.season == (season ?: 1) && it.episode == episode &&
+                    (expectedLanguage == null || it.language == expectedLanguage)
+            }
+            if (matching.isEmpty()) {
+                return ProviderEpisodeCheckResult.Failed("ANIWORLD_FALLBACK_CALENDAR_ENTRY_MISSING", checkedAt, true)
+            }
+            val released = matching.filter { it.released }
+            return checked(
+                released.firstOrNull()?.url ?: url, season, episode, released.isNotEmpty(),
+                released.any { it.language == "GER_SUB" }.takeIf { released.isNotEmpty() },
+                released.any { it.language == "GER_DUB" }.takeIf { released.isNotEmpty() },
+                checkedAt
+            )
+        }
         val document = Jsoup.parse(html, url)
         val expectedPath = "/anime/stream/$animeSlug/staffel-${season ?: 1}/episode-$episode"
         val matchingCards = document.select("section.calendarList div.seriesListContainer > div").filter { card ->

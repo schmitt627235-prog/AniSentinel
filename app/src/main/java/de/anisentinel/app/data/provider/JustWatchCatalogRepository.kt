@@ -8,6 +8,7 @@ import de.anisentinel.app.data.local.ProviderReferenceEntity
 import de.anisentinel.app.domain.provider.JustWatchCatalogResult
 import de.anisentinel.app.domain.provider.JustWatchCatalogSource
 import de.anisentinel.app.domain.provider.JustWatchCatalogTitle
+import de.anisentinel.app.domain.provider.StreamingProviderPolicy
 import java.time.Instant
 import java.text.Normalizer
 
@@ -15,6 +16,9 @@ class JustWatchCatalogRepository(
     private val dao: AniSentinelDao,
     private val source: JustWatchCatalogSource
 ) {
+    companion object {
+        const val FULL_PROVIDER_SOURCE = "JUSTWATCH_DE_FULL_OFFERS_V3"
+    }
     fun observeGenres() = dao.observeJustWatchGenres()
     fun observeKnownAnimeTitles() = dao.observeKnownAnimeJustWatchCatalogTitles()
     fun observeAllCachedTitles() = dao.observeJustWatchCatalogTitles()
@@ -78,22 +82,64 @@ class JustWatchCatalogRepository(
 
     suspend fun backfillMetadata(animeId: String): JustWatchCatalogResult {
         val anime = dao.anime(animeId) ?: return JustWatchCatalogResult.Failed("ANIME_NOT_FOUND", false)
-        val stableId = dao.justWatchMatches(animeId)
+        val aliases = JustWatchAliasPolicy.safeAliases(anime)
+        val storedMatch = dao.justWatchMatches(animeId)
             .firstOrNull { it.status == "MATCHED" && !it.justWatchId.isNullOrBlank() }
-            ?.justWatchId
+        val stableId = storedMatch?.justWatchId
             ?: dao.justWatchCatalogTitleForAnime(animeId)?.justWatchId
-        val result = if (stableId != null) {
-            source.title(stableId)
-        } else {
-            source.search(query = anime.titleGerman, first = 10)
-        }
-        if (result !is JustWatchCatalogResult.Success) return result
         val selected = if (stableId != null) {
-            result.titles.singleOrNull { it.justWatchId == stableId }
+            val direct = source.title(stableId)
+            val directTitle = (direct as? JustWatchCatalogResult.Success)?.titles
+                ?.singleOrNull { it.justWatchId == stableId }
+            if (directTitle != null && directTitle.providers.isNotEmpty()) directTitle
+            else {
+                // A node lookup can omit show-level offers although the same DE title
+                // has offers in catalog search. Never switch to a different identity.
+                var matchingSearchTitle: JustWatchCatalogTitle? = null
+                for (alias in aliases.take(5)) {
+                    val search = source.searchTitleAliases(alias, first = 30)
+                    val sameId = (search as? JustWatchCatalogResult.Success)?.titles
+                        ?.filter { it.justWatchId == stableId }?.distinctBy { it.justWatchId }
+                        ?.singleOrNull()
+                    if (sameId != null && sameId.providers.isNotEmpty()) {
+                        matchingSearchTitle = sameId
+                        break
+                    }
+                }
+                when {
+                    directTitle != null && matchingSearchTitle != null -> directTitle.copy(
+                        providers = directTitle.providers + matchingSearchTitle.providers,
+                        providerUrls = directTitle.providerUrls + matchingSearchTitle.providerUrls
+                    )
+                    matchingSearchTitle != null -> matchingSearchTitle
+                    directTitle != null -> directTitle
+                    direct !is JustWatchCatalogResult.Success -> return direct
+                    else -> null
+                }
+            }
         } else {
-            JustWatchMetadataMatchPolicy.uniqueCandidate(
-                anime.titleGerman, anime.seasonYear, "SHOW", result.titles
-            )
+            var candidate: JustWatchCatalogTitle? = null
+            var lookupFailure: JustWatchCatalogResult.Failed? = null
+            for (alias in aliases.take(5)) {
+                val result = source.searchTitleAliases(query = alias, first = 30)
+                if (result is JustWatchCatalogResult.Failed) {
+                    lookupFailure = result
+                    if (result.code == "HTTP_429") return result
+                    continue
+                }
+                if (result !is JustWatchCatalogResult.Success) continue
+                val show = JustWatchMetadataMatchPolicy.uniqueCandidate(
+                    aliases, storedMatch?.releaseYear, "SHOW", result.titles
+                )
+                val movie = JustWatchMetadataMatchPolicy.uniqueCandidate(
+                    aliases, storedMatch?.releaseYear, "MOVIE", result.titles
+                )
+                candidate = if (show == null || movie == null || show.justWatchId == movie.justWatchId)
+                    show ?: movie else null
+                if (candidate != null) break
+            }
+            if (candidate == null && lookupFailure != null) return lookupFailure
+            candidate
         } ?: return JustWatchCatalogResult.Failed("METADATA_MATCH_NOT_UNIQUE", false)
         persistSearchResults(listOf(selected), forcedAnimeId = animeId)
         selected.description?.takeIf(String::isNotBlank)?.let {
@@ -133,7 +179,12 @@ class JustWatchCatalogRepository(
         })
         titles.forEach { title ->
             val animeId = forcedAnimeId ?: idByTitle[normalize(title.title)] ?: return@forEach
-            title.providerUrls.forEach { (provider, url) ->
+            val existingReferences = dao.providerReferences(animeId).associateBy { it.provider.lowercase() }
+            (title.providers + title.providerUrls.keys)
+                .filter(StreamingProviderPolicy::isStreaming)
+                .forEach { provider ->
+                val url = title.providerUrls.entries.firstOrNull { it.key.equals(provider, true) }?.value
+                    ?: existingReferences[provider.lowercase()]?.seriesUrl
                 dao.upsertProviderReference(ProviderReferenceEntity(
                     animeId, provider, url, "UNOFFICIAL_JUSTWATCH_DIAGNOSTIC",
                     title.justWatchUrl, title.fetchedAt.epochSecond,
@@ -149,7 +200,7 @@ class JustWatchCatalogRepository(
         providers.sorted().joinToString(","),
         providerUrls.entries.sortedBy { it.key }.joinToString("\n") { "${it.key}\t${it.value}" },
         germanSubAvailable, germanDubAvailable, fetchedAt.epochSecond,
-        "UNOFFICIAL_JUSTWATCH_DIAGNOSTIC", popularityRank,
+        FULL_PROVIDER_SOURCE, popularityRank,
         MetadataTextNormalizer.decode(description), studios.mapNotNull(MetadataTextNormalizer::decode).sorted().joinToString("\n"),
         MetadataTextNormalizer.decode(descriptionOriginal), descriptionOriginalLanguage, descriptionGermanSource
     )
@@ -215,21 +266,37 @@ object JustWatchUpcomingMatchPolicy {
 
 object JustWatchMetadataMatchPolicy {
     fun uniqueCandidate(
+        aliases: Iterable<String>, year: Int?, contentType: String,
+        candidates: List<JustWatchCatalogTitle>
+    ): JustWatchCatalogTitle? {
+        val keys = aliases.map(::normalizeValue).filter(String::isNotBlank).toSet()
+        return candidates.filter { candidate ->
+            normalizeValue(candidate.title) in keys &&
+                candidate.contentType.equals(contentType, true) &&
+                (year == null || candidate.releaseYear == null || candidate.releaseYear == year)
+        }.distinctBy { it.justWatchId }.singleOrNull()
+    }
+
+    fun uniqueCandidate(
         title: String,
         year: Int?,
         contentType: String,
         candidates: List<JustWatchCatalogTitle>
     ): JustWatchCatalogTitle? {
-        val normalized = normalizeValue(title)
-        val matches = candidates.filter { candidate ->
-            normalizeValue(candidate.title) == normalized &&
-                candidate.contentType.equals(contentType, ignoreCase = true) &&
-                (year == null || candidate.releaseYear == null || candidate.releaseYear == year)
-        }.distinctBy { it.justWatchId }
-        return matches.singleOrNull()
+        return uniqueCandidate(listOf(title), year, contentType, candidates)
     }
 
     private fun normalizeValue(value: String) = Normalizer.normalize(value.lowercase(), Normalizer.Form.NFD)
         .replace(Regex("\\p{M}+"), "")
-        .replace(Regex("[^a-z0-9]+"), "")
+        .replace(Regex("[^\\p{L}\\p{N}]+"), "")
+}
+
+object JustWatchAliasPolicy {
+    fun safeAliases(anime: AnimeEntity): List<String> {
+        val primary = anime.titleGerman
+        return (listOf(primary) + listOfNotNull(anime.titleEnglish, anime.titleRomaji, anime.titleNative))
+            .map(String::trim).filter(String::isNotBlank)
+            .filter { it == primary || !CrunchyrollSeriesIdentityPolicy.isBroaderAlias(primary, it) }
+            .distinctBy(JustWatchUpcomingMatchPolicy::normalize)
+    }
 }

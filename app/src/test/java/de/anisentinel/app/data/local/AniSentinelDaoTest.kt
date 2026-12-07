@@ -599,6 +599,46 @@ class AniSentinelDaoTest {
         assertEquals(listOf(releaseTitle.id), dao.observeActiveAniWorldAnime(0).first().map { it.id })
     }
 
+    @Test
+    fun `partial Crunchyroll refresh replaces only successful series and keeps other evidence`() = runBlocking {
+        val title = anime("multi-catalog", "Multi-Catalog")
+        dao.upsertAnime(listOf(title))
+        fun release(series: String, episode: Int) = EpisodeReleaseEntity(
+            "crunchyroll-history:${title.id}:$series:s1:e$episode:ger_sub", title.id,
+            episode, null, 1_000, "Crunchyroll", "CRUNCHYROLL_ANONYMOUS_CATALOG_HISTORICAL",
+            null, "https://www.crunchyroll.com/watch/$series$episode", 1_000,
+            seasonNumber = 1, releaseLanguage = "GER_SUB", isHistoricalImport = true
+        )
+        val oldA = release("GA", 1)
+        val oldB = release("GB", 2)
+        val calendar = EpisodeReleaseEntity("calendar", title.id, 3, null, 2_000,
+            "Crunchyroll", "ANIWORLD_CALENDAR", null, null, 2_000)
+        dao.upsertEpisodeReleases(listOf(oldA, oldB, calendar))
+        dao.upsertProviderSeasonMapping(ProviderSeasonMappingEntity(
+            title.id, 1, "Crunchyroll", 1, "GA", null, null, "DE", true, 1_000
+        ))
+        dao.upsertProviderSeasonMapping(ProviderSeasonMappingEntity(
+            title.id, 2, "Crunchyroll", 2, "GB", null, null, "DE", true, 1_000
+        ))
+        val freshA = release("GA", 4)
+        val identity = ProviderMetadataIdentityEntity(
+            "identity:GA", title.id, "CRUNCHYROLL_STRUCTURED_METADATA_PROBE", "DE",
+            "GA", null, null, null, null, null, 2_000
+        )
+        dao.replaceHistoricalProviderSeries(
+            title.id, "Crunchyroll", "GA", listOf(freshA), emptyList(), emptyList(),
+            listOf(ProviderSeasonMappingEntity(
+                title.id, 1, "Crunchyroll", 1, "GA", null, null, "DE", true, 2_000
+            )), identity
+        )
+
+        assertNull(dao.release(oldA.sourceReleaseId))
+        assertNotNull(dao.release(freshA.sourceReleaseId))
+        assertNotNull(dao.release(oldB.sourceReleaseId))
+        assertNotNull(dao.release(calendar.sourceReleaseId))
+        assertEquals(setOf("GA", "GB"), dao.providerCatalogSeriesIds(title.id, "Crunchyroll").toSet())
+    }
+
     private fun anime(id: String, title: String) = AnimeEntity(
         id = id,
         anilistId = null,

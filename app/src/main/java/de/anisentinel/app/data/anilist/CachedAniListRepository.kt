@@ -2,6 +2,7 @@ package de.anisentinel.app.data.anilist
 
 import de.anisentinel.app.data.local.AniSentinelDao
 import de.anisentinel.app.data.local.CatalogEntryEntity
+import de.anisentinel.app.data.provider.ConfirmedProviderTruth
 import de.anisentinel.app.domain.model.Anime
 import java.time.Clock
 import kotlinx.coroutines.Dispatchers
@@ -19,26 +20,24 @@ class CachedAniListRepository(
 
     fun observeAnime(): Flow<List<Anime>> = combine(
         dao.observeAnime(),
-        dao.observeJustWatchProviderReferences()
+        dao.observeConfirmedProviderEvidence()
     ) { entities, references ->
-        val providers = references.groupBy { it.animeId }
+        val providers = ConfirmedProviderTruth.byAnime(references)
         entities.map { entity ->
             entity.toDomain().copy(
-                provider = de.anisentinel.app.domain.provider.StreamingProviderPolicy
-                    .visible(providers[entity.id].orEmpty().map { it.provider }).joinToString(" · ")
+                provider = providers[entity.id].orEmpty().joinToString(" · ")
             )
         }
     }
 
     fun observeActiveAniWorldAnime(fromEpochSeconds: Long): Flow<List<Anime>> = combine(
         dao.observeActiveAniWorldAnime(fromEpochSeconds),
-        dao.observeJustWatchProviderReferences()
+        dao.observeConfirmedProviderEvidence()
     ) { entities, references ->
-        val providers = references.groupBy { it.animeId }
+        val providers = ConfirmedProviderTruth.byAnime(references)
         entities.map { entity ->
             entity.toDomain().copy(
-                provider = de.anisentinel.app.domain.provider.StreamingProviderPolicy
-                    .visible(providers[entity.id].orEmpty().map { it.provider }).joinToString(" · ")
+                provider = providers[entity.id].orEmpty().joinToString(" · ")
             )
         }
     }

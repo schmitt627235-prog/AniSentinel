@@ -8,6 +8,8 @@ import androidx.room.Query
 import androidx.room.Transaction
 import kotlinx.coroutines.flow.Flow
 
+data class ConfirmedProviderEvidenceRow(val animeId: String, val provider: String)
+
 @Dao
 interface AniSentinelDao {
     @Query("""
@@ -79,6 +81,25 @@ interface AniSentinelDao {
 
     @Query("SELECT * FROM provider_references WHERE source = 'UNOFFICIAL_JUSTWATCH_DIAGNOSTIC' ORDER BY provider")
     fun observeJustWatchProviderReferences(): Flow<List<ProviderReferenceEntity>>
+
+    /** One title-level provider view for every screen; transient network failures do not remove rows. */
+    @Query("""
+        SELECT animeId, provider FROM provider_references
+        WHERE providerMarket = 'DE' OR (providerMarket IS NULL AND source = 'UNOFFICIAL_JUSTWATCH_DIAGNOSTIC')
+        UNION
+        SELECT animeId, provider FROM provider_season_mappings WHERE region = 'DE' AND available = 1
+        UNION
+        SELECT animeId, provider FROM provider_metadata_identities WHERE providerMarket = 'DE'
+        UNION
+        SELECT animeId, provider FROM episode_releases
+        WHERE isHistoricalImport = 1 AND provider IS NOT NULL AND metadataSource != 'ANIWORLD_CALENDAR'
+        UNION
+        SELECT releases.animeId AS animeId, checks.providerName AS provider
+        FROM episode_provider_availability AS checks
+        INNER JOIN episode_releases AS releases ON releases.sourceReleaseId = checks.releaseId
+        WHERE checks.status LIKE 'AVAILABLE_%' AND checks.providerName != ''
+    """)
+    fun observeConfirmedProviderEvidence(): Flow<List<ConfirmedProviderEvidenceRow>>
 
     @Query(
         """
@@ -193,6 +214,15 @@ interface AniSentinelDao {
 
     @Query("DELETE FROM episode_releases WHERE animeId = :animeId AND isHistoricalImport = 1 AND lower(COALESCE(provider, '')) = lower(:provider)")
     suspend fun deleteHistoricalProviderReleases(animeId: String, provider: String)
+
+    @Query("DELETE FROM episode_releases WHERE animeId = :animeId AND isHistoricalImport = 1 AND lower(COALESCE(provider, '')) = lower(:provider) AND substr(sourceReleaseId, 1, length(:releasePrefix)) = :releasePrefix")
+    suspend fun deleteHistoricalProviderSeriesReleases(animeId: String, provider: String, releasePrefix: String)
+
+    @Query("DELETE FROM provider_season_mappings WHERE animeId = :animeId AND lower(provider) = lower(:provider) AND providerCatalogId = :seriesId")
+    suspend fun deleteProviderSeriesMappings(animeId: String, provider: String, seriesId: String)
+
+    @Query("DELETE FROM provider_metadata_identities WHERE animeId = :animeId AND provider = :provider AND providerMarket = :market AND seriesId = :seriesId")
+    suspend fun deleteProviderSeriesIdentity(animeId: String, provider: String, market: String, seriesId: String)
 
     @Query("SELECT * FROM provider_preferences WHERE animeId = :animeId ORDER BY seasonNumber")
     fun observeProviderPreferences(animeId: String): Flow<List<ProviderPreferenceEntity>>
@@ -599,6 +629,25 @@ interface AniSentinelDao {
         deleteProviderMetadataIdentities(animeId, "CRUNCHYROLL_STRUCTURED_METADATA_PROBE", "DE")
         importHistoricalProviderCatalog(releases, references, seasons, mappings)
         identities.forEach { upsertProviderMetadataIdentity(it) }
+    }
+
+    /** A partial multi-catalog refresh may replace only a successfully parsed series. */
+    @Transaction
+    suspend fun replaceHistoricalProviderSeries(
+        animeId: String,
+        provider: String,
+        seriesId: String,
+        releases: List<EpisodeReleaseEntity>,
+        references: List<ReleaseSourceReferenceEntity>,
+        seasons: List<AnimeSeasonEntity>,
+        mappings: List<ProviderSeasonMappingEntity>,
+        identity: ProviderMetadataIdentityEntity
+    ) {
+        deleteHistoricalProviderSeriesReleases(animeId, provider, "crunchyroll-history:$animeId:$seriesId:")
+        deleteProviderSeriesMappings(animeId, provider, seriesId)
+        deleteProviderSeriesIdentity(animeId, "CRUNCHYROLL_STRUCTURED_METADATA_PROBE", "DE", seriesId)
+        importHistoricalProviderCatalog(releases, references, seasons, mappings)
+        upsertProviderMetadataIdentity(identity)
     }
 
     @Query("DELETE FROM provider_metadata_identities WHERE animeId = :animeId AND provider = :provider AND providerMarket = :market")

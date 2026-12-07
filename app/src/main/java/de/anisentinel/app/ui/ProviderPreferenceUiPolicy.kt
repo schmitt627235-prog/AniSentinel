@@ -6,6 +6,30 @@ import de.anisentinel.app.data.local.EpisodeReleaseEntity
 
 /** Keeps preference controls limited to providers verified for German availability. */
 object ProviderPreferenceUiPolicy {
+    data class ConfirmedProviderLink(val provider: String, val url: String)
+
+    /** A JustWatch reference is a navigation target, not episode or subscription evidence. */
+    fun confirmedProviderLinks(references: List<ProviderReferenceEntity>): List<ConfirmedProviderLink> =
+        references.asSequence().mapNotNull { reference ->
+            if (reference.providerMarket != "DE") return@mapNotNull null
+            val provider = selectableReference(reference.provider) ?: return@mapNotNull null
+            val url = reference.seriesUrl ?: return@mapNotNull null
+            val uri = runCatching { java.net.URI(url) }.getOrNull() ?: return@mapNotNull null
+            if (uri.scheme != "https" || uri.userInfo != null) return@mapNotNull null
+            val host = uri.host?.lowercase() ?: return@mapNotNull null
+            val allowed = when (provider) {
+                "Crunchyroll" -> host == "www.crunchyroll.com" || host == "crunchyroll.com"
+                "ADN" -> host == "animationdigitalnetwork.com" || host == "www.animationdigitalnetwork.com"
+                "Netflix" -> host == "www.netflix.com" || host == "netflix.com"
+                "Disney+" -> host == "www.disneyplus.com" || host == "disneyplus.com"
+                "ANIVERSE", "ANIVERSE Amazon Channel" -> host == "watch.amazon.de" || host == "www.primevideo.com"
+                "AKIBA PASS" -> host == "www.akibapass.tv" || host == "akibapass.tv"
+                "Apple TV" -> host == "tv.apple.com"
+                else -> false
+            }
+            if (allowed) ConfirmedProviderLink(provider, url) else null
+        }.distinctBy { it.provider to it.url }.toList()
+
     data class EpisodeCard(
         val seasonNumber: Int,
         val number: Int,
@@ -75,7 +99,8 @@ object ProviderPreferenceUiPolicy {
         provider: String?,
         canonicalSeasons: List<Int>,
         mappings: List<ProviderSeasonMappingEntity>,
-        releases: List<EpisodeReleaseEntity>
+        releases: List<EpisodeReleaseEntity>,
+        confirmedProviders: List<String> = emptyList()
     ): List<Int> {
         val mapped = mappings.asSequence()
             .filter {
@@ -89,7 +114,14 @@ object ProviderPreferenceUiPolicy {
                     (provider == null || canonicalName(it.provider.orEmpty()).equals(provider, ignoreCase = true))
             }
             .mapNotNull { it.seasonNumber }
-        return (mapped + catalogued)
+        val probeCandidates = if (confirmedProviders.any { confirmed ->
+                episodeProbeSupported(confirmed) &&
+                    (provider == null || canonicalName(confirmed).equals(provider, true))
+            }) releases.asSequence()
+                .filter { !it.isHistoricalImport && it.episodeNumber != null }
+                .map { it.seasonNumber ?: 1 }
+            else emptySequence()
+        return (mapped + catalogued + probeCandidates)
             .filter { it > 0 }
             .distinct()
             .sorted()
@@ -106,6 +138,35 @@ object ProviderPreferenceUiPolicy {
             release.isHistoricalImport && !release.provider.isNullOrBlank() &&
             (provider == null || canonicalName(release.provider.orEmpty()).equals(provider, ignoreCase = true)) &&
             (providerCatalogId == null || releaseBelongsToCatalog(release, providerCatalogId))
+    }
+
+    /** Calendar releases are episode candidates, never provider-native catalogue evidence. */
+    fun episodeCandidatesForProviderSeason(
+        releases: List<EpisodeReleaseEntity>,
+        seasonNumber: Int,
+        provider: String?,
+        confirmedProviders: List<String>
+    ): List<EpisodeReleaseEntity> {
+        if (confirmedProviders.none { confirmed ->
+                episodeProbeSupported(confirmed) &&
+                    (provider == null || canonicalName(confirmed).equals(provider, true))
+            }) return emptyList()
+        return releases.filter {
+            !it.isHistoricalImport && it.episodeNumber != null &&
+                (it.seasonNumber ?: 1) == seasonNumber
+        }
+    }
+
+    fun episodeCandidateCards(releases: List<EpisodeReleaseEntity>): List<EpisodeCard> =
+        releases.filter { it.episodeNumber != null }
+            .groupBy { (it.seasonNumber ?: 1) to requireNotNull(it.episodeNumber) }
+            .map { (key, rows) -> EpisodeCard(key.first, key.second,
+                "release-candidate:${rows.first().animeId}:${key.first}:${key.second}", rows) }
+            .sortedWith(compareBy<EpisodeCard> { it.seasonNumber }.thenBy { it.number })
+
+    fun episodeProbeSupported(provider: String): Boolean = when (canonicalName(provider)) {
+        "Netflix", "Disney+", "ANIVERSE", "ANIVERSE Amazon Channel" -> true
+        else -> false
     }
 
     internal fun releaseBelongsToCatalog(release: EpisodeReleaseEntity, catalogId: String): Boolean =
@@ -126,7 +187,12 @@ object ProviderPreferenceUiPolicy {
         (release.expectedAt != null && release.expectedAt <= now) ||
             (release.isHistoricalImport && release.expectedAt == null &&
                 (release.releaseStatus.startsWith("AVAILABLE") ||
-                    (release.provider.equals("Apple TV", true) && release.releaseStatus == "CATALOGUED")))
+                    (release.releaseStatus == "CATALOGUED" && release.metadataSource in setOf(
+                        "DISNEY_PLUS_PUBLIC_PAGE_PARTIAL",
+                        "NETFLIX_PUBLIC_PAGE_PARTIAL", "NETFLIX_PUBLIC_PAGE_COMPLETE",
+                        "ANIVERSE_PUBLIC_PAGE_PARTIAL",
+                        "APPLE_TV_PUBLIC_PAGE_PARTIAL", "APPLE_TV_PUBLIC_PAGE_COMPLETE"
+                    ))))
 
     fun providersForSeason(
         seasonNumber: Int,

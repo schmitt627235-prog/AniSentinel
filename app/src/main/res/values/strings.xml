@@ -237,6 +237,7 @@
     <string name="open_source">Quelle öffnen</string>
     <string name="episode_available_at">Verfügbar bei %1$s</string>
     <string name="episode_catalogued_at_apple_tv">Bei Apple TV gelistet · Abo/Kauf nicht bestätigt</string>
+    <string name="episode_catalogued_at_provider">Bei %1$s gelistet · Verfügbarkeit nicht bestätigt</string>
     <string name="episode_available_inferred_from_later">Aus der bestätigten Folge %1$d abgeleitet</string>
     <string name="episode_not_confirmed_checked">Bei der letzten Episodenprüfung noch nicht bestätigt</string>
     <string name="series_available_episode_unchecked">Serie/Staffel bei %1$s · diese Folge noch nicht einzeln bestätigt</string>
@@ -250,8 +251,12 @@
     <string name="provider_demo">Crunchyroll (Demo)</string>
     <string name="provider_not_checked">Streaming-Verfügbarkeit noch nicht geprüft</string>
     <string name="provider_unknown">Kein Anbieter bekannt</string>
+    <string name="confirmed_provider_list">Bestätigte Anbieter: %1$s</string>
     <string name="check_provider_now">Jetzt erneut prüfen</string>
     <string name="open_provider">Beim Anbieter öffnen</string>
+    <string name="open_named_provider">Bei %1$s öffnen</string>
+    <string name="movie_title">Film</string>
+    <string name="movie_no_episodes">Dieser Titel ist als Film erfasst und hat keine Staffeln oder Folgen. Die bestätigten Anbieterlinks führen direkt zum Film.</string>
     <string name="last_checked_epoch">Zuletzt geprüft: %1$d (Unix-Zeit)</string>
     <string name="provider_demo_saved">%1$s · lokal gespeichert</string>
     <string name="open_about">Über AniSentinel öffnen</string>
@@ -510,6 +515,12 @@
     <string name="provider_automatic">Automatisch auswählen</string>
     <string name="no_confirmed_dach_provider">Aktuell kein bestätigter DACH-Anbieter für diese Staffel.</string>
     <string name="provider_catalog_loading">Der direkte Episodenkatalog von %1$s ist noch nicht geladen oder technisch nicht verfügbar. Es werden keine Daten eines anderen Anbieters eingesetzt.</string>
+    <string name="provider_catalog_loading_now">Der Episodenkatalog von %1$s wird im Hintergrund geladen.</string>
+    <string name="provider_catalog_not_started">%1$s ist als Anbieter bestätigt. Der direkte Episodenkatalog wurde noch nicht geladen.</string>
+    <string name="provider_catalog_temporarily_failed">Der Episodenkatalog von %1$s konnte vorübergehend nicht geladen werden. Gespeicherte Daten bleiben erhalten.</string>
+    <string name="provider_catalog_not_implemented">Für %1$s ist derzeit kein vollständiger öffentlicher Episodenkatalog-Import implementiert. Der Anbieter ist bestätigt, aber es werden keine Folgen erfunden.</string>
+    <string name="provider_episode_probe_ready">%1$s ist bestätigt. Bekannte aktuelle Folgen können beim Anbieter einzeln geprüft werden; ein vollständiger historischer Katalog wird nicht behauptet.</string>
+    <string name="provider_catalog_mapping_missing">%1$s ist als Anbieter bestätigt; eine eindeutige Katalogzuordnung fehlt noch.</string>
     <string name="episode_number_with_overall">Folge %1$d (Episode %2$d)</string>
     <string name="settings_providers_enabled_count">%1$d von %2$d aktiviert</string>
     <string name="settings_back">Zurück</string>

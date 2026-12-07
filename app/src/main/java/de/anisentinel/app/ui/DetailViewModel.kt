@@ -1,6 +1,7 @@
 package de.anisentinel.app.ui
 
 import android.app.Application
+import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.viewModelScope
@@ -12,6 +13,7 @@ import de.anisentinel.app.data.local.ProviderReferenceEntity
 import de.anisentinel.app.data.local.EpisodeProviderAvailabilityEntity
 import de.anisentinel.app.data.local.ScheduledReleaseNotificationEntity
 import de.anisentinel.app.data.local.JustWatchOfferEntity
+import de.anisentinel.app.data.provider.ConfirmedProviderTruth
 import de.anisentinel.app.data.local.ReleasePostponementEntity
 import de.anisentinel.app.domain.provider.ProviderCheckRequest
 import de.anisentinel.app.data.anilist.toDomain
@@ -20,7 +22,13 @@ import de.anisentinel.app.domain.model.LanguagePreference
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.time.Instant
 
 data class DetailUiState(
     val anime: Anime? = null,
@@ -31,6 +39,7 @@ data class DetailUiState(
     val watchProfileId: String = "balanced",
     val providerReference: ProviderReferenceEntity? = null,
     val providerReferences: List<ProviderReferenceEntity> = emptyList(),
+    val confirmedProviders: List<String> = emptyList(),
     val providerAvailability: ProviderAvailabilityEntity? = null,
     val providerChecking: Boolean = false,
     val scheduledRelease: ScheduledReleaseNotificationEntity? = null,
@@ -40,6 +49,8 @@ data class DetailUiState(
     ,val providerMetadataIdentities: List<de.anisentinel.app.data.local.ProviderMetadataIdentityEntity> = emptyList()
     ,val releases: List<de.anisentinel.app.data.local.EpisodeReleaseEntity> = emptyList()
     ,val historyImportRunning: Boolean = false
+    ,val catalogImportRunningProvider: String? = null
+    ,val catalogImportFailedProviders: Set<String> = emptySet()
     ,val historyImportResult: String? = null
     ,val appleTvImportResult: String? = null
     ,val adnHistoryDiagnostics: de.anisentinel.app.data.provider.AdnHistoryDiagnostics? = null
@@ -61,9 +72,10 @@ class DetailViewModel(
     private val container = (application as AniSentinelApplication).container
     private var anime: Anime? = null
     private var animeEntity: AnimeEntity? = null
-    private var automaticCrunchyrollHistoryAttempted = false
-    private var automaticAkibaPassImportAttempted = false
-    private var automaticAppleTvImportAttempted = false
+    private val providerImportCoordinator = ProviderCatalogImportCoordinator(
+        viewModelScope, Dispatchers.IO, ::maybeImportProviderCatalogs
+    )
+    private val historyImportMutex = Mutex()
     private var historicalSeasonMappingsReconciled = false
     private val _state = MutableStateFlow(
         DetailUiState(anime = anime, loading = anime == null)
@@ -78,8 +90,6 @@ class DetailViewModel(
                 anime = cached.toDomain()
                 _state.value = _state.value.copy(anime = anime, loading = false)
                 refreshJustWatchMetadata()
-                maybeImportAkibaPass()
-                maybeImportAppleTv()
             } else {
                 _state.value = _state.value.copy(loading = false, notFound = true)
                 return@launch
@@ -118,6 +128,7 @@ class DetailViewModel(
         viewModelScope.launch {
             container.database.aniSentinelDao().observeProviderSeasonMappings(animeId).collect { rows ->
                 _state.value = _state.value.copy(providerSeasonMappings = rows)
+                requestProviderImports()
             }
         }
         viewModelScope.launch {
@@ -128,13 +139,7 @@ class DetailViewModel(
         viewModelScope.launch {
             container.database.aniSentinelDao().observeProviderMetadataIdentities(animeId).collect { rows ->
                 _state.value = _state.value.copy(providerMetadataIdentities = rows)
-                val crunchyroll = rows.firstOrNull {
-                    it.provider.contains("CRUNCHYROLL", true) && !it.sourceUrl.isNullOrBlank()
-                }
-                if (crunchyroll != null && !automaticCrunchyrollHistoryAttempted) {
-                    automaticCrunchyrollHistoryAttempted = true
-                    importCrunchyrollHistory(crunchyroll.sourceUrl!!)
-                }
+                requestProviderImports()
             }
         }
         viewModelScope.launch {
@@ -152,8 +157,15 @@ class DetailViewModel(
                     providerReference = it.firstOrNull(),
                     providerReferences = it
                 )
-                maybeImportAkibaPass()
-                maybeImportAppleTv()
+                requestProviderImports()
+            }
+        }
+        viewModelScope.launch {
+            container.database.aniSentinelDao().observeConfirmedProviderEvidence().collect { evidence ->
+                _state.value = _state.value.copy(
+                    confirmedProviders = ConfirmedProviderTruth.namesForAnime(evidence, animeId)
+                )
+                requestProviderImports()
             }
         }
         viewModelScope.launch {
@@ -186,36 +198,7 @@ class DetailViewModel(
         viewModelScope.launch {
             container.database.aniSentinelDao().observeJustWatchOffersForAnime(animeId).collect { rows ->
                 _state.value = _state.value.copy(justWatchOffers = rows)
-                maybeImportAkibaPass()
-                val offer = rows.firstOrNull {
-                    it.providerName.equals("Crunchyroll", true) && !it.offerUrl.isNullOrBlank()
-                }
-                val currentAnime = anime
-                if (offer != null && currentAnime != null && !automaticCrunchyrollHistoryAttempted) {
-                    automaticCrunchyrollHistoryAttempted = true
-                    viewModelScope.launch {
-                        _state.value = _state.value.copy(historyImportRunning = true, historyImportResult = null)
-                        val directResult = container.crunchyrollHistoricalReleaseImporter.importFromProviderUrl(
-                            animeId, currentAnime.title, offer.offerUrl!!,
-                            titleAliases = verifiedCatalogAliases()
-                        )
-                        val result = if (directResult is de.anisentinel.app.data.provider.HistoricalImportResult.Failed) {
-                            container.crunchyrollHistoricalReleaseImporter.importByTitle(
-                                animeId,
-                                currentAnime.title,
-                                titleAliases = verifiedCatalogAliases()
-                            )
-                        } else directResult
-                        _state.value = _state.value.copy(
-                            historyImportRunning = false,
-                            historyImportResult = when (result) {
-                                is de.anisentinel.app.data.provider.HistoricalImportResult.Success ->
-                                    "OK:${result.parsed}:${result.inserted}:${result.enriched}"
-                                is de.anisentinel.app.data.provider.HistoricalImportResult.Failed -> "ERROR:${result.code}"
-                            }
-                        )
-                    }
-                }
+                requestProviderImports()
             }
         }
         viewModelScope.launch {
@@ -282,13 +265,26 @@ class DetailViewModel(
 
     fun refreshJustWatchMetadata() {
         if (_state.value.metadataRefreshing) return
+        _state.value = _state.value.copy(metadataRefreshing = true, metadataRefreshError = null)
         viewModelScope.launch {
-            _state.value = _state.value.copy(metadataRefreshing = true, metadataRefreshError = null)
-            val result = container.justWatchCatalogRepository.backfillMetadata(animeId)
-            _state.value = _state.value.copy(
-                metadataRefreshing = false,
-                metadataRefreshError = (result as? de.anisentinel.app.domain.provider.JustWatchCatalogResult.Failed)?.code
-            )
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    val dao = container.database.aniSentinelDao()
+                    val cached = dao.justWatchCatalogTitleForAnime(animeId)
+                    if (cached != null && cached.source ==
+                        de.anisentinel.app.data.provider.JustWatchCatalogRepository.FULL_PROVIDER_SOURCE &&
+                        cached.providers.isNotBlank() &&
+                        Instant.now().epochSecond - cached.fetchedAt < 6 * 60 * 60 &&
+                        dao.providerReferences(animeId).any { it.source.contains("JUSTWATCH", true) }) null
+                    else container.justWatchCatalogRepository.backfillMetadata(animeId)
+                }
+                _state.value = _state.value.copy(
+                    metadataRefreshError = (result as? de.anisentinel.app.domain.provider.JustWatchCatalogResult.Failed)?.code
+                )
+            } finally {
+                _state.value = _state.value.copy(metadataRefreshing = false)
+                requestProviderImports()
+            }
         }
     }
 
@@ -328,12 +324,10 @@ class DetailViewModel(
                 _state.value = _state.value.copy(
                     metadataRefreshError = (metadata as? de.anisentinel.app.domain.provider.JustWatchCatalogResult.Failed)?.code
                 )
-                // A user refresh may retry the confirmed AKIBA PASS catalogue; the client
-                // still serves fresh index/product pages from its bounded cache.
-                automaticAkibaPassImportAttempted = false
-                maybeImportAkibaPass()
+                ProviderCatalogImportPolicy.clear(animeId)
             } finally {
                 _state.value = _state.value.copy(providerChecking = false, metadataRefreshing = false)
+                requestProviderImports()
             }
         }
     }
@@ -356,34 +350,48 @@ class DetailViewModel(
     }
 
     fun importCrunchyrollHistory(seriesUrl: String) {
-        if (_state.value.historyImportRunning) return
         viewModelScope.launch {
+            historyImportMutex.withLock {
             _state.value = _state.value.copy(historyImportRunning = true, historyImportResult = null)
-            val currentAnime = anime
-            val aliases = verifiedCatalogAliases()
-            val result = if (currentAnime != null) {
-                container.crunchyrollHistoricalReleaseImporter.importFromProviderUrl(
-                    animeId, currentAnime.title, seriesUrl, titleAliases = aliases
-                )
-            } else de.anisentinel.app.data.provider.HistoricalImportResult.Failed("ANIME_NOT_LOADED")
-            _state.value = _state.value.copy(
-                historyImportRunning = false,
-                historyImportResult = when (result) {
+            try {
+                val currentAnime = anime
+                val result = if (currentAnime != null) {
+                    container.crunchyrollHistoricalReleaseImporter.importFromProviderUrl(
+                        animeId, currentAnime.title, seriesUrl, titleAliases = verifiedCatalogAliases()
+                    )
+                } else de.anisentinel.app.data.provider.HistoricalImportResult.Failed("ANIME_NOT_LOADED")
+                _state.value = _state.value.copy(historyImportResult = when (result) {
                     is de.anisentinel.app.data.provider.HistoricalImportResult.Success ->
                         "OK:${result.parsed}:${result.inserted}:${result.enriched}"
                     is de.anisentinel.app.data.provider.HistoricalImportResult.Failed ->
                         "ERROR:${result.code}"
-                }
-            )
+                })
+            } finally { _state.value = _state.value.copy(historyImportRunning = false) }
+            }
+        }
+    }
+
+    fun checkReleaseAvailability(releaseId: String) {
+        if (_state.value.providerChecking) return
+        viewModelScope.launch {
+            _state.value = _state.value.copy(providerChecking = true)
+            try {
+                container.providerPipelineRepository.checkEpisode(releaseId)
+            } finally {
+                _state.value = _state.value.copy(providerChecking = false)
+            }
         }
     }
 
     fun diagnoseAndImportAdnHistory(showId: String) {
-        if (_state.value.historyImportRunning) return
         viewModelScope.launch {
+            historyImportMutex.withLock {
             _state.value = _state.value.copy(historyImportRunning = true, adnHistoryDiagnostics = null)
-            val result = container.adnHistoricalReleaseImporter.diagnoseAndImport(animeId, showId)
-            _state.value = _state.value.copy(historyImportRunning = false, adnHistoryDiagnostics = result)
+            try {
+                val result = container.adnHistoricalReleaseImporter.diagnoseAndImport(animeId, showId)
+                _state.value = _state.value.copy(adnHistoryDiagnostics = result)
+            } finally { _state.value = _state.value.copy(historyImportRunning = false) }
+            }
         }
     }
 
@@ -408,8 +416,10 @@ class DetailViewModel(
 
     fun checkProviderNow() {
         val currentAnime = anime ?: return
-        val reference = _state.value.providerReference ?: return
-        if (reference.provider != "CRUNCHYROLL" || _state.value.providerChecking) return
+        val reference = _state.value.providerReferences.firstOrNull {
+            it.provider.equals("Crunchyroll", true) && it.providerMarket == "DE"
+        } ?: return
+        if (_state.value.providerChecking) return
         val releaseDate = currentAnime.expectedReleaseAt
             ?.atZone(java.time.ZoneId.systemDefault())?.toLocalDate() ?: return
         _state.value = _state.value.copy(providerChecking = true)
@@ -435,24 +445,17 @@ class DetailViewModel(
                 ProviderPreferenceUiPolicy.canonicalName(mapping.provider).equals(provider, ignoreCase = true) &&
                 (seasonNumber == 0 || mapping.canonicalSeasonNumber == seasonNumber)
         }
-        val directReference = _state.value.providerReferences
-            .filter { ProviderPreferenceUiPolicy.canonicalName(it.provider).equals(provider, true) }
-            .sortedBy { reference ->
-                if (provider.equals("Crunchyroll", true) && reference.provider.contains("Amazon", true)) 1 else 0
-            }
-            .firstOrNull()
-        if (!isMapped && (seasonNumber != 0 || directReference == null)) return
+        val confirmed = _state.value.confirmedProviders.any {
+            de.anisentinel.app.domain.provider.ProviderVisibilityPolicy.canonicalId(it) ==
+                de.anisentinel.app.domain.provider.ProviderVisibilityPolicy.canonicalId(provider)
+        }
+        if (!isMapped && (seasonNumber != 0 || !confirmed)) return
         viewModelScope.launch {
             container.database.aniSentinelDao().upsertProviderPreference(
                 de.anisentinel.app.data.local.ProviderPreferenceEntity(
                     animeId, seasonNumber, provider, java.time.Instant.now().epochSecond
                 )
             )
-            val currentAnime = anime
-            if (seasonNumber == 0 && provider.equals("Crunchyroll", true) &&
-                currentAnime != null && directReference?.seriesUrl != null) {
-                importCrunchyrollHistory(directReference.seriesUrl)
-            }
         }
     }
 
@@ -468,92 +471,249 @@ class DetailViewModel(
             )).filter(String::isNotBlank).toSet()
     }
 
-    private fun maybeImportAkibaPass() {
-        if (automaticAkibaPassImportAttempted || anime == null) return
-        val confirmedReference = _state.value.providerReferences.any {
-            it.provider.contains("akiba", true) && it.source.contains("JUSTWATCH", true)
-        }
-        val confirmedOffer = _state.value.justWatchOffers.any {
-            it.providerName.contains("akiba", true) && it.source.contains("JUSTWATCH", true)
-        }
-        if (!confirmedReference && !confirmedOffer) return
-        automaticAkibaPassImportAttempted = true
-        viewModelScope.launch {
-            val dao = container.database.aniSentinelDao()
-            val existing = dao.providerMappingsForAnimeProvider(animeId, "AKIBA PASS")
-            val now = java.time.Instant.now().epochSecond
-            if (existing.isNotEmpty() && existing.all { now - it.lastConfirmedAt < 6 * 60 * 60 }) {
-                return@launch
+    private fun requestProviderImports() { providerImportCoordinator.request() }
+
+    /** One IO worker consumes conflated requests; an import cannot consume another provider's trigger. */
+    private suspend fun maybeImportProviderCatalogs() {
+        val row = animeEntity ?: return
+        if (_state.value.metadataRefreshing) return
+        val dao = container.database.aniSentinelDao()
+        // Film storefront pages are navigation targets, not season/episode catalogues.
+        if (dao.justWatchCatalogTitleForAnime(animeId)?.contentType.equals("MOVIE", ignoreCase = true)) return
+        val references = dao.providerReferences(animeId)
+        val identities = dao.providerMetadataIdentities(animeId)
+        val offers = _state.value.justWatchOffers
+        val aliases = verifiedCatalogAliases() + listOfNotNull(
+            row.titleGerman, row.titleEnglish, row.titleRomaji, row.titleNative
+        )
+        val now = Instant.now().epochSecond
+
+        suspend fun runImport(provider: String, action: suspend () -> Boolean) {
+            if (!ProviderCatalogImportPolicy.canAttempt(animeId, provider, Instant.now().epochSecond)) return
+            historyImportMutex.withLock {
+                _state.value = _state.value.copy(
+                    historyImportRunning = true,
+                    catalogImportRunningProvider = provider,
+                    catalogImportFailedProviders = _state.value.catalogImportFailedProviders - provider
+                )
+                val success = try { action() }
+                catch (cancelled: CancellationException) { throw cancelled }
+                catch (error: Exception) {
+                    Log.w("AniSentinel-CatalogImport", "provider=$provider exception=${error::class.simpleName}")
+                    false
+                }
+                finally {
+                    _state.value = _state.value.copy(
+                        historyImportRunning = false,
+                        catalogImportRunningProvider = null
+                    )
+                }
+                _state.value = _state.value.copy(
+                    catalogImportFailedProviders = if (success) _state.value.catalogImportFailedProviders - provider
+                        else _state.value.catalogImportFailedProviders + provider
+                )
+                ProviderCatalogImportPolicy.record(animeId, provider, Instant.now().epochSecond, success)
             }
-            val row = dao.anime(animeId) ?: return@launch
-            val aliases = buildSet {
-                add(row.titleGerman)
-                listOfNotNull(row.titleEnglish, row.titleRomaji, row.titleNative).forEach(::add)
-                addAll(verifiedCatalogAliases())
-            }.filter(String::isNotBlank).toSet()
-            _state.value = _state.value.copy(historyImportRunning = true)
-            val result = container.akibaPassCatalogImporter.importByTitle(animeId, aliases)
-            _state.value = _state.value.copy(
-                historyImportRunning = false,
-                historyImportResult = when (result) {
+        }
+
+        val crunchyrollMappings = dao.providerMappingsForAnimeProvider(animeId, "Crunchyroll")
+        val historical = dao.episodeReleasesForAnime(animeId).filter { it.isHistoricalImport }
+        val crunchyrollConfirmed = references.any {
+            it.provider.equals("Crunchyroll", true) && it.providerMarket == "DE"
+        } || offers.any { it.providerName.equals("Crunchyroll", true) } ||
+            identities.any { it.provider.contains("CRUNCHYROLL", true) && it.providerMarket == "DE" } ||
+            crunchyrollMappings.any { it.available && it.region == "DE" }
+        if (crunchyrollConfirmed && !ProviderCatalogImportPolicy.hasFreshCatalog(
+                crunchyrollMappings.minOfOrNull { it.lastConfirmedAt },
+                historical.any { it.provider.equals("Crunchyroll", true) }, now
+            )) {
+            runImport("Crunchyroll") {
+                Log.i("AniSentinel-CatalogImport", "provider=Crunchyroll attempt")
+                val url = references.firstOrNull {
+                    it.provider.contains("Crunchyroll", true) && !it.provider.contains("Amazon", true) &&
+                        !it.seriesUrl.isNullOrBlank()
+                }?.seriesUrl ?: identities.firstOrNull {
+                    it.provider.contains("CRUNCHYROLL", true) && !it.sourceUrl.isNullOrBlank()
+                }?.sourceUrl ?: offers.firstOrNull {
+                    it.providerName.equals("Crunchyroll", true) && !it.offerUrl.isNullOrBlank()
+                }?.offerUrl
+                val importer = container.crunchyrollHistoricalReleaseImporter
+                val direct = url?.let {
+                    importer.importFromProviderUrl(animeId, row.titleGerman, it, titleAliases = aliases)
+                }
+                val result = if (direct is de.anisentinel.app.data.provider.HistoricalImportResult.Success) direct
+                else importer.importByTitle(animeId, row.titleGerman, titleAliases = aliases)
+                if (result is de.anisentinel.app.data.provider.HistoricalImportResult.Failed) {
+                    val directCode = (direct as? de.anisentinel.app.data.provider.HistoricalImportResult.Failed)?.code
+                    Log.w("AniSentinel-CatalogImport", "provider=Crunchyroll code=${result.code.take(100)} direct=${directCode?.take(100)}")
+                }
+                _state.value = _state.value.copy(historyImportResult = when (result) {
+                    is de.anisentinel.app.data.provider.HistoricalImportResult.Success ->
+                        "OK:${result.parsed}:${result.inserted}:${result.enriched}"
+                    is de.anisentinel.app.data.provider.HistoricalImportResult.Failed -> "ERROR:${result.code}"
+                })
+                if (result is de.anisentinel.app.data.provider.HistoricalImportResult.Success) {
+                    val confirmedUrl = dao.providerMappingsForAnimeProvider(animeId, "Crunchyroll")
+                        .firstNotNullOfOrNull { it.providerSeriesUrl }
+                    if (confirmedUrl != null && references.none {
+                            it.provider.equals("Crunchyroll", true) && !it.seriesUrl.isNullOrBlank()
+                        }) {
+                        dao.upsertProviderReference(ProviderReferenceEntity(
+                            animeId, "Crunchyroll", confirmedUrl, "CRUNCHYROLL_ANONYMOUS_CATALOG",
+                            confirmedUrl, now, "DE"
+                        ))
+                    }
+                }
+                result is de.anisentinel.app.data.provider.HistoricalImportResult.Success
+            }
+        }
+
+        val adnReference = references.firstOrNull { it.provider.equals("ADN", true) ||
+            it.provider.contains("Animation Digital Network", true) }
+        val adnMappings = dao.providerMappingsForAnimeProvider(animeId, "ADN")
+        val adnId = identities.firstOrNull { it.provider.startsWith("ADN") }?.seriesId
+            ?: adnMappings.firstNotNullOfOrNull { it.providerSeriesId }
+            ?: Regex("/(?:show|de/video)/(\\d+)(?:-|/|\\?|$)")
+                .find(adnReference?.seriesUrl.orEmpty())?.groupValues?.get(1)
+        if (adnId != null && !ProviderCatalogImportPolicy.hasFreshCatalog(
+                adnMappings.minOfOrNull { it.lastConfirmedAt },
+                historical.any { it.provider.equals("ADN", true) }, now
+            )) {
+            runImport("ADN") {
+                val result = container.adnHistoricalReleaseImporter.diagnoseAndImport(animeId, adnId)
+                _state.value = _state.value.copy(adnHistoryDiagnostics = result)
+                result.result.startsWith("IMPORTED")
+            }
+        }
+
+        val akibaMappings = dao.providerMappingsForAnimeProvider(animeId, "AKIBA PASS")
+        val akibaConfirmed = references.any { it.provider.contains("akiba", true) } ||
+            offers.any { it.providerName.contains("akiba", true) } ||
+            identities.any { it.provider.contains("akiba", true) && it.providerMarket == "DE" } ||
+            akibaMappings.any { it.available && it.region == "DE" }
+        if (akibaConfirmed && !ProviderCatalogImportPolicy.hasFreshCatalog(
+                akibaMappings.minOfOrNull { it.lastConfirmedAt },
+                historical.any { it.provider.equals("AKIBA PASS", true) }, now
+            )) {
+            runImport("AKIBA PASS") {
+                val result = container.akibaPassCatalogImporter.importByTitle(animeId, aliases)
+                _state.value = _state.value.copy(historyImportResult = when (result) {
                     is de.anisentinel.app.data.provider.HistoricalImportResult.Success ->
                         "AKIBA_OK:${result.parsed}:${result.inserted}"
                     is de.anisentinel.app.data.provider.HistoricalImportResult.Failed ->
                         "AKIBA_ERROR:${result.code}"
-                }
-            )
+                })
+                result is de.anisentinel.app.data.provider.HistoricalImportResult.Success
+            }
         }
-    }
 
-    private fun maybeImportAppleTv() {
-        if (automaticAppleTvImportAttempted || anime == null) return
-        val officialFallbackUrl = de.anisentinel.app.data.provider.AppleTvOfficialPageRegistry
-            .confirmedUrl(animeId, animeEntity?.titleGerman)
-        val confirmed = _state.value.providerReferences.any {
+        val appleReference = references.firstOrNull {
             de.anisentinel.app.data.provider.AppleTvCatalogImporter.isAppleTvStoreProvider(it.provider) &&
-                it.source in setOf(
-                    "UNOFFICIAL_JUSTWATCH_DIAGNOSTIC",
-                    de.anisentinel.app.data.provider.AppleTvCatalogImporter.OFFICIAL_PUBLIC_SOURCE
-                ) &&
-                it.providerMarket.equals("DE", true) &&
+                it.providerMarket == "DE" &&
                 de.anisentinel.app.data.provider.AppleTvPublicCatalogParser.isAppleShowUrl(it.seriesUrl.orEmpty())
         }
-        if (!confirmed && officialFallbackUrl == null) return
-        automaticAppleTvImportAttempted = true
-        viewModelScope.launch {
-            val dao = container.database.aniSentinelDao()
-            val existing = dao.providerMappingsForAnimeProvider(animeId, "Apple TV")
-            val now = java.time.Instant.now().epochSecond
-            val malformedPreviousDuration = dao.episodeReleasesForAnime(animeId).any {
-                it.provider.equals("Apple TV", true) &&
-                    (it.providerEpisodeDuration?.length ?: 0) > 30
+        val appleMappings = dao.providerMappingsForAnimeProvider(animeId, "Apple TV")
+        val officialFallbackUrl = de.anisentinel.app.data.provider.AppleTvOfficialPageRegistry
+            .confirmedUrl(animeId, row.titleGerman)
+            ?: appleMappings.firstNotNullOfOrNull { mapping ->
+                mapping.providerSeriesUrl?.takeIf(
+                    de.anisentinel.app.data.provider.AppleTvPublicCatalogParser::isAppleShowUrl
+                )
             }
-            val partialAppleCatalog = dao.episodeReleasesForAnime(animeId).any {
-                it.provider.equals("Apple TV", true) && it.isHistoricalImport &&
-                    it.metadataSource == "APPLE_TV_PUBLIC_PAGE_PARTIAL"
+        val appleEpisodes = historical.filter { it.provider.equals("Apple TV", true) }
+        val appleNeedsUpgrade = appleEpisodes.any {
+            it.metadataSource == "APPLE_TV_PUBLIC_PAGE_PARTIAL" ||
+                (it.providerEpisodeDuration?.length ?: 0) > 30
+        }
+        if ((appleReference != null || officialFallbackUrl != null) &&
+            (appleNeedsUpgrade || !ProviderCatalogImportPolicy.hasFreshCatalog(
+                appleMappings.minOfOrNull { it.lastConfirmedAt }, appleEpisodes.isNotEmpty(), now
+            ))) {
+            runImport("Apple TV") {
+                val result = if (appleReference != null)
+                    container.appleTvCatalogImporter.importFromJustWatch(animeId, aliases)
+                else container.appleTvCatalogImporter.importFromOfficialPage(
+                    animeId, requireNotNull(officialFallbackUrl), aliases
+                )
+                _state.value = _state.value.copy(appleTvImportResult = when (result) {
+                    is de.anisentinel.app.data.provider.HistoricalImportResult.Success ->
+                        "APPLE_TV_OK:${result.inserted}"
+                    is de.anisentinel.app.data.provider.HistoricalImportResult.Failed ->
+                        "APPLE_TV_ERROR:${result.code}"
+                })
+                result is de.anisentinel.app.data.provider.HistoricalImportResult.Success
             }
-            if (!malformedPreviousDuration && !partialAppleCatalog && existing.isNotEmpty() &&
-                existing.all { now - it.lastConfirmedAt < 6 * 60 * 60 }) return@launch
-            val aliases = verifiedCatalogAliases()
-            val result = if (confirmed) container.appleTvCatalogImporter.importFromJustWatch(animeId, aliases)
-            else container.appleTvCatalogImporter.importFromOfficialPage(
-                animeId, requireNotNull(officialFallbackUrl), aliases
-            )
-            _state.value = _state.value.copy(appleTvImportResult = when (result) {
-                is de.anisentinel.app.data.provider.HistoricalImportResult.Success ->
-                    "APPLE_TV_PARTIAL:${result.inserted}"
-                is de.anisentinel.app.data.provider.HistoricalImportResult.Failed ->
-                    "APPLE_TV_ERROR:${result.code}"
-            })
+        }
+
+        val disneyReference = references.firstOrNull {
+            de.anisentinel.app.domain.provider.ProviderVisibilityPolicy.canonicalId(it.provider) == "disney_plus" &&
+                it.providerMarket == "DE" &&
+                it.seriesUrl?.startsWith("https://www.disneyplus.com/") == true
+        }
+        val disneyMappings = dao.providerMappingsForAnimeProvider(animeId, "Disney+")
+        if (disneyReference?.seriesUrl != null && !ProviderCatalogImportPolicy.hasFreshCatalog(
+                disneyMappings.minOfOrNull { it.lastConfirmedAt },
+                historical.any { it.provider.equals("Disney+", true) }, now
+            )) {
+            runImport("Disney+") {
+                val result = container.disneyPlusCatalogImporter.importFromOfficialPage(
+                    animeId, disneyReference.seriesUrl, aliases
+                )
+                if (result is de.anisentinel.app.data.provider.HistoricalImportResult.Failed)
+                    Log.w("AniSentinel-CatalogImport", "provider=Disney+ code=${result.code.take(100)}")
+                result is de.anisentinel.app.data.provider.HistoricalImportResult.Success
+            }
+        }
+
+        val netflixReference = references.firstOrNull {
+            de.anisentinel.app.domain.provider.ProviderVisibilityPolicy.canonicalId(it.provider) == "netflix" &&
+                it.providerMarket == "DE" &&
+                it.seriesUrl?.startsWith("https://www.netflix.com/") == true
+        }
+        val netflixMappings = dao.providerMappingsForAnimeProvider(animeId, "Netflix")
+        if (netflixReference?.seriesUrl != null && !ProviderCatalogImportPolicy.hasFreshCatalog(
+                netflixMappings.minOfOrNull { it.lastConfirmedAt },
+                historical.any { it.provider.equals("Netflix", true) }, now
+            )) {
+            runImport("Netflix") {
+                val result = container.netflixCatalogImporter.importFromOfficialPage(
+                    animeId, netflixReference.seriesUrl, aliases
+                )
+                if (result is de.anisentinel.app.data.provider.HistoricalImportResult.Failed)
+                    Log.w("AniSentinel-CatalogImport", "provider=Netflix code=${result.code.take(100)}")
+                result is de.anisentinel.app.data.provider.HistoricalImportResult.Success
+            }
+        }
+
+        val aniverseReference = references.firstOrNull {
+            de.anisentinel.app.domain.provider.ProviderVisibilityPolicy.canonicalId(it.provider) == "aniverse" &&
+                it.providerMarket == "DE" &&
+                (it.seriesUrl?.startsWith("https://watch.amazon.de/") == true ||
+                    it.seriesUrl?.startsWith("https://www.primevideo.com/") == true)
+        }
+        val aniverseMappings = dao.providerMappingsForAnimeProvider(animeId, "ANIVERSE Amazon Channel")
+        if (aniverseReference?.seriesUrl != null && !ProviderCatalogImportPolicy.hasFreshCatalog(
+                aniverseMappings.minOfOrNull { it.lastConfirmedAt },
+                historical.any { it.provider?.contains("ANIVERSE", true) == true }, now
+            )) {
+            runImport("ANIVERSE") {
+                val result = container.aniverseCatalogImporter.importFromOfficialPage(
+                    animeId, aniverseReference.seriesUrl, aliases
+                )
+                if (result is de.anisentinel.app.data.provider.HistoricalImportResult.Failed)
+                    Log.w("AniSentinel-CatalogImport", "provider=ANIVERSE code=${result.code.take(100)}")
+                result is de.anisentinel.app.data.provider.HistoricalImportResult.Success
+            }
         }
     }
 
     fun importAppleTvOfficialPage(url: String) {
-        if (_state.value.historyImportRunning || !de.anisentinel.app.data.provider.AppleTvPublicCatalogParser.isAppleShowUrl(url)) {
+        if (!de.anisentinel.app.data.provider.AppleTvPublicCatalogParser.isAppleShowUrl(url)) {
             _state.value = _state.value.copy(appleTvImportResult = "APPLE_TV_ERROR:APPLE_TV_SHOW_URL_INVALID")
             return
         }
         viewModelScope.launch {
+            historyImportMutex.withLock {
             _state.value = _state.value.copy(historyImportRunning = true, appleTvImportResult = null)
             try {
                 val result = container.appleTvCatalogImporter.importFromOfficialPage(
@@ -567,6 +727,7 @@ class DetailViewModel(
                 })
             } finally {
                 _state.value = _state.value.copy(historyImportRunning = false)
+            }
             }
         }
     }

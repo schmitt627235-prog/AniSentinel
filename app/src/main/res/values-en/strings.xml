@@ -232,6 +232,7 @@
     <string name="open_source">Open source</string>
     <string name="episode_available_at">Available on %1$s</string>
     <string name="episode_catalogued_at_apple_tv">Listed on Apple TV · subscription/purchase not confirmed</string>
+    <string name="episode_catalogued_at_provider">Listed on %1$s · availability not confirmed</string>
     <string name="episode_available_inferred_from_later">Inferred from confirmed episode %1$d</string>
     <string name="episode_not_confirmed_checked">Not confirmed by the latest episode check</string>
     <string name="series_available_episode_unchecked">Series/season on %1$s · this episode is not individually confirmed yet</string>
@@ -245,6 +246,7 @@
     <string name="provider_demo">Crunchyroll (Demo)</string>
     <string name="provider_not_checked">Streaming availability has not been checked</string>
     <string name="provider_unknown">No provider is known</string>
+    <string name="confirmed_provider_list">Confirmed providers: %1$s</string>
     <string name="check_provider_now">Check again now</string>
     <string name="open_provider">Open provider</string>
     <string name="last_checked_epoch">Last checked: %1$d (Unix time)</string>
@@ -421,6 +423,12 @@
     <string name="provider_automatic">Select automatically</string>
     <string name="no_confirmed_dach_provider">No confirmed provider for this season in Germany yet.</string>
     <string name="provider_catalog_loading">The direct episode catalog for %1$s has not been loaded or is technically unavailable. Data from another provider will not be substituted.</string>
+    <string name="provider_catalog_loading_now">The episode catalog for %1$s is loading in the background.</string>
+    <string name="provider_catalog_not_started">%1$s is confirmed as a provider. The direct episode catalog has not been loaded yet.</string>
+    <string name="provider_catalog_temporarily_failed">The episode catalog for %1$s could not be loaded temporarily. Saved data remains available.</string>
+    <string name="provider_catalog_not_implemented">A complete public episode catalog import is not implemented for %1$s. The provider is confirmed, but episodes will not be invented.</string>
+    <string name="provider_episode_probe_ready">%1$s is confirmed. Known current episodes can be checked individually with the provider; a complete historical catalog is not implied.</string>
+    <string name="provider_catalog_mapping_missing">%1$s is confirmed as a provider; an unambiguous catalog match is still missing.</string>
     <string name="episode_number_with_overall">Episode %1$d (overall %2$d)</string>
     <string name="anticipated_titles_short">Anticipated</string>
 </resources>
