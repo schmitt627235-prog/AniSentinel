@@ -55,10 +55,10 @@ class ProviderSelectionPolicyTest {
         assertEquals("Crunchyroll", ProviderSelectionPolicy.select(2, references, mappings, preferences).references.single().provider)
     }
 
-    @Test fun providerGapCreatesNoPhantomProvider() {
+    @Test fun staleMappingDoesNotBlockConfirmedReferenceRediscovery() {
         val result = ProviderSelectionPolicy.select(1, references, listOf(mapping(1, "ADN", available = false)), emptyList())
-        assertTrue(result.references.isEmpty())
-        assertEquals("NO_CONFIRMED_DACH_PROVIDER", result.reason)
+        assertEquals(references.toSet(), result.references.toSet())
+        assertEquals("REDISCOVERY", result.reason)
     }
 
     @Test fun discoveryProbesCrunchyrollBeforeOtherUnconfirmedReferences() {

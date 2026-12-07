@@ -9,6 +9,23 @@ sealed interface TitleMatchDecision {
 }
 
 object JustWatchTitleMatcher {
+    /** Exact known aliases only; a singleton search result is not proof of identity. */
+    fun decideExact(
+        aliases: Iterable<String>, seriesStartYear: Int?, contentType: String,
+        candidates: List<JustWatchTitleMatch>
+    ): TitleMatchDecision {
+        val keys = aliases.map(::normalize).filter(String::isNotBlank).toSet()
+        val matches = candidates.filter {
+            normalize(it.title) in keys && it.contentType.equals(contentType, true) &&
+                (seriesStartYear == null || it.releaseYear == null || seriesStartYear == it.releaseYear)
+        }.distinctBy { it.justWatchId }
+        return when (matches.size) {
+            0 -> TitleMatchDecision.NoMatch
+            1 -> TitleMatchDecision.Unique(matches.single())
+            else -> TitleMatchDecision.Ambiguous(matches)
+        }
+    }
+
     fun decide(title: String, seriesStartYear: Int?, contentType: String, candidates: List<JustWatchTitleMatch>): TitleMatchDecision {
         val compatible = candidates.filter {
             titleScore(title, it.title, it.releaseYear) >= SAFE_MATCH_SCORE &&

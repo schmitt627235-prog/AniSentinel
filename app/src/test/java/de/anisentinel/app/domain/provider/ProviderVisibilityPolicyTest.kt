@@ -50,6 +50,7 @@ class ProviderVisibilityPolicyTest {
         assertEquals("adn", ProviderVisibilityPolicy.canonicalId("Animation Digital Network"))
         assertEquals("disney_plus", ProviderVisibilityPolicy.canonicalId("Disney Plus"))
         assertEquals("akiba_pass", ProviderVisibilityPolicy.canonicalId("AKIBA PASS"))
+        assertEquals("akiba_pass", ProviderVisibilityPolicy.canonicalId("Akibapass"))
         assertEquals("apple_tv", ProviderVisibilityPolicy.canonicalId("Apple TV Store"))
         assertEquals(null, ProviderVisibilityPolicy.canonicalId("Apple TV+"))
     }

@@ -37,13 +37,12 @@ object ProviderSelectionPolicy {
         references.firstOrNull { normalize(it.provider) in availableProviders }
             ?.let { return Result(listOf(it), "AUTO_CONFIRMED_DACH") }
 
-        // No provider-season mapping exists yet: probe references once to discover the mapping.
-        return if (mappings.none { it.canonicalSeasonNumber == seasonNumber }) {
-            Result(
-                references.sortedBy { if (normalize(it.provider) == "crunchyroll") 0 else 1 },
-                "DISCOVERY"
-            )
-        } else Result(emptyList(), "NO_CONFIRMED_DACH_PROVIDER")
+        // A stale or unrelated mapping cannot suppress a confirmed provider's
+        // individual episode probe. It is only positive evidence for that provider.
+        return Result(
+            references.sortedBy { if (normalize(it.provider) == "crunchyroll") 0 else 1 },
+            if (mappings.any { it.canonicalSeasonNumber == seasonNumber }) "REDISCOVERY" else "DISCOVERY"
+        )
     }
 
     private fun normalize(value: String) = value.lowercase()

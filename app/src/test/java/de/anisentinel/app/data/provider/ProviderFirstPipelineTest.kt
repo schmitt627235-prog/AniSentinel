@@ -7,6 +7,7 @@ import de.anisentinel.app.data.local.AnimeEntity
 import de.anisentinel.app.data.local.AniSentinelDatabase
 import de.anisentinel.app.data.local.EpisodeReleaseEntity
 import de.anisentinel.app.data.local.EpisodeProviderAvailabilityEntity
+import de.anisentinel.app.data.local.ProviderReferenceEntity
 import de.anisentinel.app.data.release.AniWorldEpisodeFallbackChecker
 import de.anisentinel.app.data.release.AniWorldEpisodePage
 import de.anisentinel.app.domain.provider.JustWatchOffer
@@ -42,6 +43,52 @@ class ProviderFirstPipelineTest {
     }
 
     @After fun close() = database.close()
+
+    @Test fun cachedProbeProvidersAreCheckedWithoutHistoricalCatalogOrCurrentJustWatchAccess() = runBlocking {
+        val now = Instant.parse("2026-09-27T10:00:00Z")
+        val dao = database.aniSentinelDao()
+        dao.upsertAnime(listOf(AnimeEntity(
+            "anime", null, null, "Example", null, null, null, "", null, null,
+            null, 2026, null, now.epochSecond
+        )))
+        dao.upsertEpisodeReleases(listOf(EpisodeReleaseEntity(
+            "release", "anime", 8, null, now.minusSeconds(60).epochSecond,
+            null, "ANIWORLD_CALENDAR", null, null, now.epochSecond,
+            seasonNumber = 1, releaseLanguage = "GER_SUB"
+        )))
+        val providers = listOf("Netflix", "Disney+", "ANIVERSE Amazon Channel")
+        providers.forEach { provider ->
+            dao.upsertProviderReference(ProviderReferenceEntity(
+                "anime", provider, null, "UNOFFICIAL_JUSTWATCH_DIAGNOSTIC", null,
+                now.minusSeconds(3_600).epochSecond, "DE"
+            ))
+        }
+        val probed = mutableSetOf<String>()
+        val adapters = providers.map { provider -> object : ProviderMetadataAdapter {
+            override val adapterId = "TEST_${provider.filter(Char::isLetter)}"
+            override fun supports(providerName: String) = providerName == provider
+            override suspend fun probe(request: ProviderMetadataProbeRequest, identity: ProviderMetadataIdentity?): ProviderMetadataProbeResult {
+                assertEquals(8, request.episodeNumber)
+                probed += provider
+                return ProviderMetadataProbeResult.CheckFailed("TEMPORARY", now, true)
+            }
+        } }
+        val source = object : JustWatchPartnerSource {
+            override suspend fun lookup(title: String, year: Int?, contentType: String,
+                seasonNumber: Int?, episodeNumber: Int) = JustWatchSourceResult.SourceNotConfigured()
+        }
+        val repository = ProviderPipelineRepository(
+            dao, source, UnconfiguredProviderEpisodeChecker,
+            AniWorldEpisodeFallbackChecker(loader = { error("Fallback not due") }), adapters
+        )
+
+        repository.checkEpisode("release", now)
+
+        assertEquals(providers.toSet(), probed)
+        assertEquals(providers.toSet(), dao.episodeProviderAvailability("release")
+            .filter { it.source.startsWith("TEST_") }.map { it.providerName }.toSet())
+        assertEquals(providers.toSet(), dao.providerReferences("anime").map { it.provider }.toSet())
+    }
 
     @Test fun directProviderSuccessIsPersistedBeforeAndWithoutAniWorldFallback() = runBlocking {
         val now = Instant.parse("2026-08-16T12:00:00Z")

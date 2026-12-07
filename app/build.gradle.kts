@@ -24,8 +24,8 @@ android {
         applicationId = "de.anisentinel.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 68
-        versionName = "0.25.16"
+        versionCode = 80
+        versionName = "0.25.28"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables.useSupportLibrary = true

@@ -189,6 +189,46 @@ class UnofficialJustWatchDiagnosticSource : JustWatchPartnerSource, JustWatchCat
         }
     }
 
+    override suspend fun searchTitleAliases(query: String, first: Int): JustWatchCatalogResult = withContext(Dispatchers.IO) {
+        val german = search(query = query, contentTypes = setOf("SHOW", "MOVIE"), first = first)
+        if (german is JustWatchCatalogResult.Failed && german.code == "HTTP_429") return@withContext german
+        val english = try {
+            val filter = JSONObject().apply {
+                put("includeTitlesWithoutUrl", true)
+                put("objectTypes", JSONArray().put("SHOW").put("MOVIE"))
+                put("searchQuery", query.trim())
+            }
+            val variables = JSONObject().apply {
+                put("first", first.coerceIn(1, 50)); put("offset", 0)
+                put("country", ProviderMarketPolicy.GERMANY); put("language", "en"); put("filter", filter)
+            }
+            post(body("GetCatalogTitles", CATALOG_QUERY, variables))
+                .optJSONObject("data")?.optJSONObject("popularTitles")
+                ?.optJSONArray("edges").objects().mapIndexedNotNull { index, edge ->
+                    edge.optJSONObject("node")?.toCatalogTitle(index)
+                }
+        } catch (error: Exception) {
+            Log.w(TAG, "English-label catalog search failed", error)
+            emptyList()
+        }
+        val germanTitles = (german as? JustWatchCatalogResult.Success)?.titles.orEmpty()
+        if (german !is JustWatchCatalogResult.Success && english.isEmpty()) german
+        else JustWatchCatalogResult.Success(titles = mergeCatalogOfferEvidence(germanTitles + english))
+    }
+
+    /** Different language labels can return different offer fragments for the same DE title ID. */
+    internal fun mergeCatalogOfferEvidence(rows: List<JustWatchCatalogTitle>): List<JustWatchCatalogTitle> {
+        val byId = rows.groupBy { it.justWatchId }
+        return rows.map { row ->
+            val sameTitle = byId.getValue(row.justWatchId)
+            row.copy(
+                providers = sameTitle.flatMap { it.providers }.toSet(),
+                providerUrls = sameTitle.flatMap { it.providerUrls.entries }
+                    .associate { it.key to it.value }
+            )
+        }
+    }
+
     @Synchronized
     private fun post(body: JSONObject): JSONObject {
         val waitMillis = (lastRequestAtMillis + MIN_REQUEST_INTERVAL_MS - System.currentTimeMillis()).coerceAtLeast(0)
@@ -240,15 +280,20 @@ class UnofficialJustWatchDiagnosticSource : JustWatchPartnerSource, JustWatchCat
             optJSONArray("subtitleLanguages").strings(), optString("standardWebURL").takeIf { it.isNotBlank() }, Instant.now())
     }
 
+    internal fun parseCatalogNode(node: JSONObject): JustWatchCatalogTitle? = node.toCatalogTitle()
+
     private fun JSONObject.toCatalogTitle(popularityRank: Int? = null): JustWatchCatalogTitle? {
         val content = optJSONObject("content") ?: return null
         val id = optString("id").takeIf(String::isNotBlank) ?: return null
         val title = content.optString("title").takeIf(String::isNotBlank) ?: return null
         val offers = optJSONArray("offers").objects()
-        val providerUrls = offers.mapNotNull { offer ->
+        val namedOffers = offers.mapNotNull { offer ->
             val name = offer.optJSONObject("package")?.optString("clearName")?.takeIf(String::isNotBlank)
+            if (name == null) null else name to offer
+        }
+        val providerUrls = namedOffers.mapNotNull { (name, offer) ->
             val url = offer.optString("standardWebURL").takeIf(String::isNotBlank)
-            if (name != null && url != null) name to url else null
+            if (url != null) name to url else null
         }.toMap()
         val audio = offers.flatMap { it.optJSONArray("audioLanguages").strings() }.toSet()
         val subtitles = offers.flatMap { it.optJSONArray("subtitleLanguages").strings() }.toSet()
@@ -260,7 +305,7 @@ class UnofficialJustWatchDiagnosticSource : JustWatchPartnerSource, JustWatchCat
             genres = content.optJSONArray("genres").objects().mapNotNull { it.optString("shortName").takeIf(String::isNotBlank) }.toSet(),
             coverUrl = content.optString("posterUrl").takeIf(String::isNotBlank)?.let(::posterUrl),
             justWatchUrl = content.optString("fullPath").takeIf(String::isNotBlank)?.let { "https://www.justwatch.com$it" },
-            providers = providerUrls.keys,
+            providers = namedOffers.map { it.first }.toSet(),
             providerUrls = providerUrls,
             germanSubAvailable = subtitles.any(::isGerman).takeIf { audio.isNotEmpty() || subtitles.isNotEmpty() },
             germanDubAvailable = audio.any(::isGerman).takeIf { audio.isNotEmpty() || subtitles.isNotEmpty() },
@@ -354,6 +399,6 @@ class UnofficialJustWatchDiagnosticSource : JustWatchPartnerSource, JustWatchCat
         private val EPISODES_QUERY = """query GetTitleNode(${'$'}nodeId: ID!, ${'$'}country: Country!, ${'$'}language: Language!) { node(id: ${'$'}nodeId) { ... on Season { episodes(sortDirection: ASC) { ...AniSentinelTitle } } } } $DETAILS"""
         private val TITLE_QUERY = """query GetTitleNode(${'$'}nodeId: ID!, ${'$'}country: Country!, ${'$'}language: Language!) { node(id: ${'$'}nodeId) { ...AniSentinelTitle } } $DETAILS"""
         private val GENRES_QUERY = """query GetGenres(${'$'}language: Language!) { genres { shortName translation(language: ${'$'}language) } }"""
-        private val CATALOG_QUERY = """query GetCatalogTitles(${'$'}country: Country!, ${'$'}language: Language!, ${'$'}first: Int!, ${'$'}offset: Int!, ${'$'}filter: TitleFilter!) { popularTitles(country: ${'$'}country, filter: ${'$'}filter, first: ${'$'}first, sortBy: POPULAR, offset: ${'$'}offset) { edges { node { id objectType content(country: ${'$'}country, language: ${'$'}language) { title originalReleaseYear fullPath posterUrl genres { shortName } } offers(country: ${'$'}country, platform: WEB, filter: {bestOnly: true}) { standardWebURL subtitleLanguages audioLanguages package { packageId clearName } } } } } }"""
+        private val CATALOG_QUERY = """query GetCatalogTitles(${'$'}country: Country!, ${'$'}language: Language!, ${'$'}first: Int!, ${'$'}offset: Int!, ${'$'}filter: TitleFilter!) { popularTitles(country: ${'$'}country, filter: ${'$'}filter, first: ${'$'}first, sortBy: POPULAR, offset: ${'$'}offset) { edges { node { id objectType content(country: ${'$'}country, language: ${'$'}language) { title originalReleaseYear fullPath posterUrl genres { shortName } } offers(country: ${'$'}country, platform: WEB, filter: {bestOnly: false}) { standardWebURL subtitleLanguages audioLanguages package { packageId clearName } } } } } }"""
     }
 }

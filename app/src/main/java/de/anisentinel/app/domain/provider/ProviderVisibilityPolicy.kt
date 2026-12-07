@@ -9,7 +9,7 @@ object ProviderVisibilityPolicy {
         value.contains("netflix", true) -> "netflix"
         value.contains("disney", true) -> "disney_plus"
         value.contains("aniverse", true) -> "aniverse"
-        value.contains("akiba pass", true) -> "akiba_pass"
+        value.contains(Regex("akiba[\\s_-]*pass", RegexOption.IGNORE_CASE)) -> "akiba_pass"
         (value.equals("Apple TV", true) || value.equals("Apple TV Store", true)) -> "apple_tv"
         else -> null
     }

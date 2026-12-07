@@ -8,7 +8,8 @@ import de.anisentinel.app.data.local.AnimeEntity
 import de.anisentinel.app.data.local.EpisodeProviderAvailabilityEntity
 import de.anisentinel.app.data.local.EpisodeReleaseEntity
 import de.anisentinel.app.data.local.JustWatchCatalogTitleEntity
-import de.anisentinel.app.data.local.ProviderReferenceEntity
+import de.anisentinel.app.data.local.ConfirmedProviderEvidenceRow
+import de.anisentinel.app.data.provider.ConfirmedProviderTruth
 import de.anisentinel.app.data.provider.JustWatchTitleMatcher
 import java.time.Instant
 import kotlinx.coroutines.flow.SharingStarted
@@ -114,14 +115,14 @@ class SecondaryViewModel(application: Application) : AndroidViewModel(applicatio
         val releases: List<EpisodeReleaseEntity>,
         val anime: List<AnimeEntity>,
         val availability: List<EpisodeProviderAvailabilityEntity>,
-        val providerReferences: List<ProviderReferenceEntity>
+        val providerReferences: List<ConfirmedProviderEvidenceRow>
     )
     private val base = combine(
         dao.observeKnownAnimeJustWatchCatalogTitles(),
         dao.observeAllEpisodeReleases(),
         dao.observeAnime(),
         dao.observeAllEpisodeProviderAvailability(),
-        dao.observeJustWatchProviderReferences()
+        dao.observeConfirmedProviderEvidence()
     ) { catalog, releases, anime, availability, references ->
         BaseData(catalog, releases, anime, availability, references)
     }
@@ -136,7 +137,7 @@ class SecondaryViewModel(application: Application) : AndroidViewModel(applicatio
         releases: List<EpisodeReleaseEntity>,
         anime: List<AnimeEntity>,
         availability: List<EpisodeProviderAvailabilityEntity>,
-        providerReferences: List<ProviderReferenceEntity>,
+        providerReferences: List<ConfirmedProviderEvidenceRow>,
         postponements: List<de.anisentinel.app.data.local.ReleasePostponementEntity>
     ): SecondaryUiState {
         val now = Instant.now().epochSecond
@@ -148,7 +149,7 @@ class SecondaryViewModel(application: Application) : AndroidViewModel(applicatio
         val animeById = anime.associateBy { it.id }
         val activeIds = CurrentSeasonResolver.activeAnimeIds(releases, now)
         val catalogByAnime = catalog.filter { it.internalAnimeId != null }.groupBy { it.internalAnimeId!! }
-        val referencesByAnime = providerReferences.groupBy { it.animeId }
+        val providersByAnime = ConfirmedProviderTruth.byAnime(providerReferences)
         val currentSeasonTitles = activeIds.mapNotNull { animeId ->
             val sourceAnime = animeById[animeId] ?: return@mapNotNull null
             val knownTitles = listOfNotNull(
@@ -164,10 +165,7 @@ class SecondaryViewModel(application: Application) : AndroidViewModel(applicatio
                 id = animeId,
                 title = sourceAnime.titleGerman,
                 subtitle = listOfNotNull(sourceAnime.season, sourceAnime.seasonYear?.toString()).joinToString(" · "),
-                providers = StreamingProviderPolicy.visible(
-                    enrichment.flatMap { it.providers.split(',').filter(String::isNotBlank) } +
-                        referencesByAnime[animeId].orEmpty().map { it.provider }
-                ),
+                providers = providersByAnime[animeId].orEmpty(),
                 coverUrl = enrichment.firstNotNullOfOrNull { it.coverUrl } ?: sourceAnime.coverUrl
             )
         }.sortedBy { it.title.lowercase() }

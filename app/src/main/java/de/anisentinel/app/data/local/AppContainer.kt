@@ -40,6 +40,9 @@ import de.anisentinel.app.data.provider.AdnHistoricalReleaseImporter
 import de.anisentinel.app.data.provider.CrunchyrollAnonymousCatalogClient
 import de.anisentinel.app.data.provider.AkibaPassCatalogImporter
 import de.anisentinel.app.data.provider.AppleTvCatalogImporter
+import de.anisentinel.app.data.provider.DisneyPlusCatalogImporter
+import de.anisentinel.app.data.provider.NetflixCatalogImporter
+import de.anisentinel.app.data.provider.AniverseCatalogImporter
 
 class AppContainer(context: Context) {
     val database: AniSentinelDatabase = Room.databaseBuilder(
@@ -158,6 +161,9 @@ class AppContainer(context: Context) {
     val adnHistoricalReleaseImporter = AdnHistoricalReleaseImporter(database.aniSentinelDao())
     val akibaPassCatalogImporter = AkibaPassCatalogImporter(database.aniSentinelDao(), akibaPassCatalogClient)
     val appleTvCatalogImporter = AppleTvCatalogImporter(database.aniSentinelDao())
+    val disneyPlusCatalogImporter = DisneyPlusCatalogImporter(database.aniSentinelDao())
+    val netflixCatalogImporter = NetflixCatalogImporter(database.aniSentinelDao())
+    val aniverseCatalogImporter = AniverseCatalogImporter(database.aniSentinelDao())
     val watcherEngine = WatcherEngine(providerRepository, ProfileWatchScheduler())
     val androidNotificationDispatcher =
         AndroidNotificationDispatcher(context.applicationContext)

@@ -1,6 +1,7 @@
 package de.anisentinel.app.data.provider
 
 import de.anisentinel.app.data.local.AnimeExternalIdEntity
+import de.anisentinel.app.data.local.AnimeEntity
 import de.anisentinel.app.data.local.AniSentinelDao
 import de.anisentinel.app.data.local.EpisodeProviderAvailabilityEntity
 import de.anisentinel.app.data.local.JustWatchOfferEntity
@@ -45,7 +46,7 @@ class ProviderPipelineRepository(
         if (animeIds == null && lastCompletedAt?.isAfter(now.minusSeconds(10 * 60)) == true) {
             return@withLock ProviderPipelineRun(0, 0, 0)
         }
-        dao.deletePhysicalProviderReferences()
+        // Never mutate cached provider evidence before a network refresh succeeds.
         val due = dao.dueAniWorldReleases(now.epochSecond, now.minusSeconds(7 * 86_400).epochSecond, 100)
         val upcoming = dao.nextAniWorldReleases(now.epochSecond, 150)
         val releases = providerSyncCandidates(due, upcoming, 150)
@@ -58,21 +59,14 @@ class ProviderPipelineRepository(
         var matched = 0; var checked = 0; var failed = 0
         for (release in releases) {
             val anime = dao.anime(release.animeId) ?: continue
-            dao.providerReferences(release.animeId)
-                .filterNot { StreamingProviderPolicy.isStreaming(it.provider) }
-                .forEach { dao.deleteProviderReference(it.animeId, it.provider) }
             val storedMatch = dao.justWatchMatches(release.animeId)
                 .firstOrNull { it.status == "MATCHED" && it.justWatchId != null }
             val context = providerMatchContext(anime.seasonYear, release.expectedAt, storedMatch?.releaseYear)
             // Provider discovery is title-level only. Do not query JustWatch seasons/episodes here;
             // concrete episode availability is exclusively checked by the official provider path.
-            val lookup = source.lookup(anime.titleGerman, context.seriesStartYear, "SHOW", null, 0)
-            if (lookup !is JustWatchSourceResult.Success) { failed++; continue }
-            val decision = storedMatch?.let { stored ->
-                lookup.matches.firstOrNull { it.justWatchId == stored.justWatchId }
-                    ?.let(TitleMatchDecision::Unique)
-            } ?: sourceValidatedUnique(lookup)
-                ?: JustWatchTitleMatcher.decide(anime.titleGerman, context.seriesStartYear, "SHOW", lookup.matches)
+            val resolved = lookupMatchedProvider(anime, context.seriesStartYear, storedMatch?.justWatchId)
+            if (resolved == null) { failed++; continue }
+            val (lookup, decision) = resolved
             when (decision) {
                 is TitleMatchDecision.Unique -> {
                     val matchId = "jw-match:${release.animeId}"
@@ -85,6 +79,7 @@ class ProviderPipelineRepository(
                         lookup.offers.firstOrNull()?.offerUrl)))
                     lookup.catalogTitles.firstOrNull { it.justWatchId == candidate.justWatchId }?.let { catalog ->
                         dao.upsertJustWatchCatalogTitles(listOf(catalog.toEntity(release.animeId)))
+                        persistCatalogProviderReferences(release.animeId, catalog, now)
                     }
                     val offers = lookup.offers.filter {
                         it.justWatchId == candidate.justWatchId && StreamingProviderPolicy.isStreaming(it.providerName)
@@ -96,8 +91,10 @@ class ProviderPipelineRepository(
                         offer.subtitleLanguages.sorted().joinToString(","), offer.offerUrl, offer.fetchedAt.epochSecond,
                         "UNOFFICIAL_JUSTWATCH_DIAGNOSTIC") })
                     offers.distinctBy { it.providerId }.forEach { offer ->
+                        val priorUrl = dao.providerReferences(release.animeId)
+                            .firstOrNull { it.provider.equals(offer.providerName, true) }?.seriesUrl
                         dao.upsertProviderReference(ProviderReferenceEntity(
-                            release.animeId, offer.providerName, offer.offerUrl,
+                            release.animeId, offer.providerName, offer.offerUrl ?: priorUrl,
                             "UNOFFICIAL_JUSTWATCH_DIAGNOSTIC", offer.offerUrl, now.epochSecond,
                             ProviderMarketPolicy.GERMANY
                         ))
@@ -177,12 +174,12 @@ class ProviderPipelineRepository(
 
         // JustWatch resolves title/provider identity only. Its availability must never become
         // episode evidence; cached provider identities remain usable during resolver outages.
-        val lookup = source.lookup(anime.titleGerman, context.seriesStartYear, "SHOW", null, 0)
-        val success = lookup as? JustWatchSourceResult.Success
-
-        val selectedId = storedMatch?.justWatchId ?: success?.matches?.let { matches ->
-            (JustWatchTitleMatcher.decide(anime.titleGerman, context.seriesStartYear, "SHOW", matches) as? TitleMatchDecision.Unique)
-                ?.match?.justWatchId
+        val resolved = lookupMatchedProvider(anime, context.seriesStartYear, storedMatch?.justWatchId)
+        val success = resolved?.first
+        val selectedId = (resolved?.second as? TitleMatchDecision.Unique)?.match?.justWatchId
+            ?: storedMatch?.justWatchId
+        success?.catalogTitles?.firstOrNull { it.justWatchId == selectedId }?.let {
+            persistCatalogProviderReferences(release.animeId, it, now)
         }
         // JustWatch is deliberately provider discovery only. Its episode offers are neither positive
         // nor negative evidence for a concrete provider episode. The official provider checker below
@@ -191,8 +188,10 @@ class ProviderPipelineRepository(
             .filter { it.justWatchId == selectedId }
             .distinctBy { it.providerId }
             .forEach { offer ->
+                val priorUrl = dao.providerReferences(release.animeId)
+                    .firstOrNull { it.provider.equals(offer.providerName, true) }?.seriesUrl
                 dao.upsertProviderReference(ProviderReferenceEntity(
-                    release.animeId, offer.providerName, offer.offerUrl,
+                    release.animeId, offer.providerName, offer.offerUrl ?: priorUrl,
                     "UNOFFICIAL_JUSTWATCH_DIAGNOSTIC", offer.offerUrl, now.epochSecond,
                     ProviderMarketPolicy.GERMANY
                 ))
@@ -393,18 +392,22 @@ class ProviderPipelineRepository(
             dao.upsertAnimeSeason(de.anisentinel.app.data.local.AnimeSeasonEntity(
                 release.animeId, canonicalSeason, adapter.adapterId, result.checkedAt.epochSecond
             ))
-            dao.upsertProviderSeasonMapping(de.anisentinel.app.data.local.ProviderSeasonMappingEntity(
-                animeId = release.animeId,
-                canonicalSeasonNumber = canonicalSeason,
-                provider = reference.provider,
-                providerSeasonNumber = it.seasonNumber,
-                providerSeriesId = it.seriesId,
-                providerSeasonId = it.seasonId,
-                providerSeriesUrl = it.sourceUrl ?: reference.seriesUrl,
-                region = "DE",
-                available = result is ProviderMetadataProbeResult.Available,
-                lastConfirmedAt = result.checkedAt.epochSecond
-            ))
+            // A single negative episode probe cannot revoke an already confirmed
+            // season or create a provider catalogue from a title-level match.
+            if (result is ProviderMetadataProbeResult.Available) {
+                dao.upsertProviderSeasonMapping(de.anisentinel.app.data.local.ProviderSeasonMappingEntity(
+                    animeId = release.animeId,
+                    canonicalSeasonNumber = canonicalSeason,
+                    provider = reference.provider,
+                    providerSeasonNumber = it.seasonNumber,
+                    providerSeriesId = it.seriesId,
+                    providerSeasonId = it.seasonId,
+                    providerSeriesUrl = it.sourceUrl ?: reference.seriesUrl,
+                    region = "DE",
+                    available = true,
+                    lastConfirmedAt = result.checkedAt.epochSecond
+                ))
+            }
         }
         val availability = (result as? ProviderMetadataProbeResult.Available)?.availability
         val status = when (result) {
@@ -507,6 +510,38 @@ class ProviderPipelineRepository(
             else if (overdueSeconds > 0) "OVERDUE_UNCONFIRMED"
             else "PENDING_CONFIRMATION"
         )
+    }
+
+    private suspend fun lookupMatchedProvider(
+        anime: AnimeEntity, year: Int?, storedId: String?
+    ): Pair<JustWatchSourceResult.Success, TitleMatchDecision>? {
+        var last: Pair<JustWatchSourceResult.Success, TitleMatchDecision>? = null
+        val aliases = JustWatchAliasPolicy.safeAliases(anime)
+        for (alias in aliases.take(5)) {
+            val lookup = source.lookup(alias, year, "SHOW", null, 0)
+            if (lookup !is JustWatchSourceResult.Success) continue
+            val decision = storedId?.let { id ->
+                lookup.matches.firstOrNull { it.justWatchId == id }?.let(TitleMatchDecision::Unique)
+            } ?: JustWatchTitleMatcher.decideExact(aliases, year, "SHOW", lookup.matches)
+            last = lookup to decision
+            if (decision !is TitleMatchDecision.NoMatch) return last
+        }
+        return last
+    }
+
+    private suspend fun persistCatalogProviderReferences(
+        animeId: String, title: JustWatchCatalogTitle, now: Instant
+    ) {
+        val existing = dao.providerReferences(animeId).associateBy { it.provider.lowercase() }
+        (title.providers + title.providerUrls.keys)
+            .filter(StreamingProviderPolicy::isStreaming)
+            .forEach { provider ->
+                dao.upsertProviderReference(ProviderReferenceEntity(
+                    animeId, provider, title.providerUrls[provider] ?: existing[provider.lowercase()]?.seriesUrl,
+                    "UNOFFICIAL_JUSTWATCH_DIAGNOSTIC", title.justWatchUrl, now.epochSecond,
+                    ProviderMarketPolicy.GERMANY
+                ))
+            }
     }
 
     private suspend fun persistJustWatchOffer(releaseId: String, season: Int?, episode: Int, language: String?, offer: JustWatchOffer, now: Instant) {

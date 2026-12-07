@@ -116,6 +116,7 @@ fun AnimeDetailScreen(
         return
     }
     val isAniList = anime.source == "ANILIST"
+    val isMovie = state.justWatchMetadata?.contentType.equals("MOVIE", ignoreCase = true)
     val context = LocalContext.current
     val resolvedStatus = ReleaseStatusResolver().resolve(anime)
     val activeCalendarSeason = state.releases
@@ -134,9 +135,10 @@ fun AnimeDetailScreen(
     // Null means automatic mode: merge every confirmed German provider catalogue.
     // AniWorld calendar seasons never define catalogue navigation.
     val seasonStructureProvider = savedAnimeProvider
-    val providerSeasonNumbers = ProviderPreferenceUiPolicy.catalogSeasonsForProvider(
-        seasonStructureProvider, state.providerSeasonMappings
-    ).map { it.seasonNumber }.distinct().sorted()
+    val providerSeasonNumbers = ProviderPreferenceUiPolicy.seasonsForProvider(
+        seasonStructureProvider, state.canonicalSeasons.map { it.canonicalSeasonNumber },
+        state.providerSeasonMappings, state.releases, state.confirmedProviders
+    )
     // An explicit provider selection must never fall back to another provider's
     // season catalogue. Calendar rows remain visible as schedule evidence, but
     // provider seasons/episodes stay strictly provider scoped.
@@ -151,26 +153,17 @@ fun AnimeDetailScreen(
             selectedSeason = defaultSeason
         }
     }
-    LaunchedEffect(savedAnimeProvider, providerSeasonNumbers, state.providerReferences) {
-        if (savedAnimeProvider.equals("Crunchyroll", true) && providerSeasonNumbers.isEmpty()) {
-            state.providerReferences.firstOrNull {
-                ProviderPreferenceUiPolicy.canonicalName(it.provider).equals("Crunchyroll", true) &&
-                    !it.provider.contains("Amazon", true) && !it.seriesUrl.isNullOrBlank()
-            }?.seriesUrl?.let(detailViewModel::importCrunchyrollHistory)
-        }
-    }
     val animeDefaultProvider = savedAnimeProvider
-    val invalidAnimePreference = animeDefaultProvider?.takeIf {
-        ProviderPreferenceUiPolicy.isInvalidAnimePreference(
-            it, state.providerSeasonMappings, state.providerReferences
-        )
+    val animeProviderNames = state.confirmedProviders
+    val invalidAnimePreference = animeDefaultProvider?.takeIf { selected ->
+        animeProviderNames.none { provider ->
+            de.anisentinel.app.domain.provider.ProviderVisibilityPolicy.canonicalId(provider) ==
+                de.anisentinel.app.domain.provider.ProviderVisibilityPolicy.canonicalId(selected)
+        }
     }
     // Automatic mode intentionally stays provider-neutral so all confirmed catalogues
     // can contribute seasons and episodes. An explicit choice remains strictly scoped.
     val effectiveSeasonProvider = animeDefaultProvider
-    val animeProviderNames = ProviderPreferenceUiPolicy.providersForAnime(
-        state.providerSeasonMappings, state.providerReferences
-    )
     LaunchedEffect(selectedSeason) {
         if (selectedSeason > 0) detailViewModel.refreshSeasonAvailability(selectedSeason)
     }
@@ -377,7 +370,7 @@ fun AnimeDetailScreen(
             item {
                 DetailSection(stringResource(R.string.providers)) {
                     val providerSummary = ProviderSummaryResolver.resolve(
-                        hasProviderReference = state.providerReference != null,
+                        hasProviderReference = state.confirmedProviders.isNotEmpty(),
                         titleStatus = state.providerAvailability?.status,
                         confirmedEpisodeProviders = state.episodeChecks
                             .filter { it.status.startsWith("AVAILABLE") }
@@ -394,7 +387,9 @@ fun AnimeDetailScreen(
                         it.provider.startsWith("ADN") && it.providerMarket == "DE"
                     }
                     Text(
-                        when (providerSummary.status) {
+                        if (state.confirmedProviders.isNotEmpty() && providerSummary.status != ProviderSummaryStatus.AVAILABLE)
+                            stringResource(R.string.confirmed_provider_list, state.confirmedProviders.joinToString(", "))
+                        else when (providerSummary.status) {
                             ProviderSummaryStatus.UNKNOWN -> stringResource(R.string.provider_unknown)
                             ProviderSummaryStatus.NOT_CHECKED -> stringResource(R.string.provider_not_checked)
                             ProviderSummaryStatus.AVAILABLE -> providerSummary.provider?.let {
@@ -426,7 +421,14 @@ fun AnimeDetailScreen(
                             }
                         }
                     }
-                    if (state.providerReference?.provider.equals("Crunchyroll", true)) {
+                    if (!isMovie) ProviderPreferenceUiPolicy.confirmedProviderLinks(state.providerReferences).forEach { link ->
+                        TextButton(onClick = { context.openProviderUrlSafely(link.url) }) {
+                            Text(stringResource(R.string.open_named_provider, link.provider))
+                        }
+                    }
+                    if (state.providerReferences.any {
+                            it.provider.equals("Crunchyroll", true) && it.providerMarket == "DE"
+                        }) {
                         Button(onClick = detailViewModel::checkProviderNow, enabled = !state.providerChecking) {
                             Text(stringResource(R.string.check_provider_now))
                         }
@@ -485,6 +487,16 @@ fun AnimeDetailScreen(
                     Text(studios.joinToString(" · "))
                 }
             }
+            if (isMovie) item {
+                DetailSection(stringResource(R.string.movie_title)) {
+                    Text(stringResource(R.string.movie_no_episodes))
+                    ProviderPreferenceUiPolicy.confirmedProviderLinks(state.providerReferences).forEach { link ->
+                        TextButton(onClick = { context.openProviderUrlSafely(link.url) }) {
+                            Text(stringResource(R.string.open_named_provider, link.provider))
+                        }
+                    }
+                }
+            } else {
             item { SectionHeader(stringResource(R.string.episodes)) }
             item {
                 DetailSection(stringResource(R.string.preferred_provider_for_anime)) {
@@ -520,9 +532,21 @@ fun AnimeDetailScreen(
             }
             if (savedAnimeProvider != null && providerSeasonNumbers.isEmpty()) item {
                 DetailSection(savedAnimeProvider) {
-                    if (state.historyImportRunning) CircularProgressIndicator()
+                    val catalogStatus = ProviderCatalogStatusPolicy.resolve(
+                        savedAnimeProvider, state.confirmedProviders, state.providerSeasonMappings,
+                        state.releases, state.catalogImportRunningProvider, state.catalogImportFailedProviders
+                    )
+                    if (catalogStatus == ProviderCatalogStatus.PROVIDER_CATALOG_LOADING) CircularProgressIndicator()
                     Text(
-                        stringResource(R.string.provider_catalog_loading, savedAnimeProvider),
+                        stringResource(when (catalogStatus) {
+                            ProviderCatalogStatus.PROVIDER_CATALOG_LOADING -> R.string.provider_catalog_loading_now
+                            ProviderCatalogStatus.PROVIDER_CATALOG_FAILED -> R.string.provider_catalog_temporarily_failed
+                            ProviderCatalogStatus.PROVIDER_CATALOG_UNSUPPORTED -> R.string.provider_catalog_not_implemented
+                            ProviderCatalogStatus.PROVIDER_EPISODE_PROBE_READY -> R.string.provider_episode_probe_ready
+                            ProviderCatalogStatus.PROVIDER_MAPPING_MISSING -> R.string.provider_catalog_mapping_missing
+                            ProviderCatalogStatus.PROVIDER_CATALOG_NOT_STARTED -> R.string.provider_catalog_not_started
+                            else -> R.string.provider_catalog_loading
+                        }, savedAnimeProvider),
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
@@ -554,6 +578,9 @@ fun AnimeDetailScreen(
             val providerScopedSeasonReleases = ProviderPreferenceUiPolicy.releasesForProviderSeason(
                 state.releases, selectedSeason, effectiveSeasonProvider
             )
+            val episodeCandidates = ProviderPreferenceUiPolicy.episodeCandidatesForProviderSeason(
+                state.releases, selectedSeason, effectiveSeasonProvider, state.confirmedProviders
+            )
             val currentCalendarSeason = state.releases
                 .filterNot { it.isHistoricalImport || it.sourceReleaseId.startsWith("crunchyroll-history:") || it.sourceReleaseId.startsWith("adn-history:") }
                 .maxOfOrNull { it.seasonNumber ?: 1 }
@@ -564,8 +591,8 @@ fun AnimeDetailScreen(
                 providerScopedSeasonReleases, useHistoricalEpisodes
             )
                 .filter { ProviderPreferenceUiPolicy.isVisibleCatalogEpisode(it, java.time.Instant.now().epochSecond) }
-            val newestRelevantReleaseIds = providerScopedSeasonReleases
-                .filter { ProviderPreferenceUiPolicy.isVisibleCatalogEpisode(it, java.time.Instant.now().epochSecond) }
+            val newestRelevantReleaseIds = (providerScopedSeasonReleases + episodeCandidates)
+                .filter { (it.expectedAt ?: Long.MAX_VALUE) <= java.time.Instant.now().epochSecond }
                 .sortedByDescending { it.expectedAt ?: Long.MIN_VALUE }
                 .take(2)
                 .mapTo(mutableSetOf()) { it.sourceReleaseId }
@@ -573,7 +600,9 @@ fun AnimeDetailScreen(
                 .mapNotNull { it.episodeNumber }
                 .maxOrNull() ?: 0
             val confirmedCards = ProviderPreferenceUiPolicy.confirmedEpisodeCards(currentSeasonCardReleases)
-            val visibleCards = if (confirmedCards.isNotEmpty()) confirmedCards else {
+            val candidateCards = ProviderPreferenceUiPolicy.episodeCandidateCards(episodeCandidates)
+            val visibleCards = if (confirmedCards.isNotEmpty() || candidateCards.isNotEmpty())
+                confirmedCards + candidateCards else {
                 val fallback = if (isAniList) listOfNotNull(anime.episode.takeIf { it > 0 })
                 else EpisodeCardResolver.visibleEpisodeNumbers(selectedSeasonEpisodeCount, currentSeasonCardReleases)
                 fallback.map { ProviderPreferenceUiPolicy.EpisodeCard(selectedSeason, it, "fallback:$it", emptyList()) }
@@ -621,6 +650,8 @@ fun AnimeDetailScreen(
                 val historicalRelease = historicalCandidates
                     .filter { it.releaseLanguage == preferredHistoricalLanguage }
                     .ifEmpty { historicalCandidates }
+                    .maxByOrNull { it.expectedAt ?: Long.MIN_VALUE }
+                val episodeCandidate = card.releases.filterNot { it.isHistoricalImport }
                     .maxByOrNull { it.expectedAt ?: Long.MIN_VALUE }
                 // A provider may expose the same work through several official catalogues.
                 // Keep one episode card, but retain one deep link per catalogue.
@@ -673,6 +704,13 @@ fun AnimeDetailScreen(
                     historicalRelease?.provider.equals("Apple TV", true) &&
                         historicalRelease?.releaseStatus == "CATALOGUED" ->
                         stringResource(R.string.episode_catalogued_at_apple_tv)
+                    historicalRelease?.releaseStatus == "CATALOGUED" ->
+                        stringResource(
+                            R.string.episode_catalogued_at_provider,
+                            de.anisentinel.app.domain.provider.StreamingProviderPolicy.displayName(
+                                historicalRelease.provider ?: "Provider"
+                            )
+                        )
                     concreteOfferProviders.isNotEmpty() -> stringResource(R.string.episode_not_confirmed_checked)
                     concreteCheck != null ->
                         stringResource(R.string.episode_not_confirmed_checked)
@@ -682,7 +720,8 @@ fun AnimeDetailScreen(
                 val isConfirmedAvailable = effectiveAvailableCheck != null ||
                     historicalRelease?.releaseStatus?.startsWith("AVAILABLE") == true
                 val showAvailabilityCheck = AvailabilityActionPolicy.showCheck(
-                    historicalRelease?.sourceReleaseId, newestRelevantReleaseIds, isConfirmedAvailable
+                    (historicalRelease ?: episodeCandidate)?.sourceReleaseId,
+                    newestRelevantReleaseIds, isConfirmedAvailable
                 )
                 Card(
                     colors = CardDefaults.cardColors(
@@ -699,7 +738,7 @@ fun AnimeDetailScreen(
                             Text(stringResource(R.string.episode_number, episode), Modifier.padding(start = 12.dp))
                         }
                         Column(Modifier.padding(top = 8.dp)) {
-                            historicalRelease?.episodeTitle?.takeIf(String::isNotBlank)?.let {
+                            (historicalRelease ?: episodeCandidate)?.episodeTitle?.takeIf(String::isNotBlank)?.let {
                                 Text(it, style = MaterialTheme.typography.titleSmall)
                             }
                             historicalRelease?.providerEpisodeDuration?.takeIf(String::isNotBlank)?.let {
@@ -728,7 +767,7 @@ fun AnimeDetailScreen(
                             }
                         }
                     }
-                    if (historicalRelease != null || providerDeepLink != null || identity != null) {
+                    if (historicalRelease != null || episodeCandidate != null || providerDeepLink != null || identity != null) {
                         Column(
                             Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -757,6 +796,18 @@ fun AnimeDetailScreen(
                                         onClick = { context.openProviderUrlSafely(url) }
                                     ) {
                                         Text("${release?.provider ?: "Provider"} · ${stringResource(R.string.open_at_provider)}")
+                                    }
+                                }
+                                episodeCandidate?.takeIf {
+                                    showAvailabilityCheck && (it.expectedAt ?: Long.MAX_VALUE) <=
+                                        java.time.Instant.now().epochSecond
+                                }?.let { release ->
+                                    Button(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        enabled = !state.providerChecking,
+                                        onClick = { detailViewModel.checkReleaseAvailability(release.sourceReleaseId) }
+                                    ) {
+                                        Text(stringResource(if (state.providerChecking) R.string.diagnostic_check_running else R.string.diagnostic_check_now))
                                     }
                                 }
                             }
@@ -792,6 +843,7 @@ fun AnimeDetailScreen(
                         }
                     }
                 }
+            }
             }
             item { Spacer(Modifier.height(20.dp)) }
         }

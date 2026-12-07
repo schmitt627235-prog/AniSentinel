@@ -13,6 +13,7 @@ class CrunchyrollAnonymousCatalogClientTest {
     private val transport = CrunchyrollCatalogTransport { url ->
         when {
             "/objects/GEWATCHDE" in url -> response(url, """{"data":[{"series_id":"GSERIES"}]}""")
+            "/objects/GEWATCHNESTED" in url -> response(url, """{"data":[{"episode_metadata":{"series_id":"GSERIES"}}]}""")
             "/discover/search" in url -> response(url, """{"data":[
                 {"type":"series","items":[
                     {"id":"GDAEMONS","type":"series","title":"Daemons of the Shadow Realm"},
@@ -73,6 +74,11 @@ class CrunchyrollAnonymousCatalogClientTest {
             listOf("GDAEMONS", "GDAEMONS2"),
             client.resolveSeriesAll("Daemons of the Shadow Realm")
         )
+    }
+
+    @Test fun resolvesWatchIdFromEpisodeMetadataWithoutExactTitle() = runBlocking {
+        val client = CrunchyrollAnonymousCatalogClient(transport)
+        assertEquals("GSERIES", client.resolveSeries("https://www.crunchyroll.com/watch/GEWATCHNESTED", "Unrelated localized title"))
     }
 
     @Test fun resolvesProviderStylingWithoutConfusingParentSeries() = runBlocking {

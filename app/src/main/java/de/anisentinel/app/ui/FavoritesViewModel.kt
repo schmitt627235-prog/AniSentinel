@@ -8,6 +8,7 @@ import de.anisentinel.app.data.anilist.toDomain
 import de.anisentinel.app.domain.model.Anime
 import de.anisentinel.app.data.local.EpisodeReleaseEntity
 import de.anisentinel.app.data.local.ReleasePostponementEntity
+import de.anisentinel.app.data.provider.ConfirmedProviderTruth
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.combine
@@ -45,7 +46,7 @@ class FavoritesViewModel(application: Application) : AndroidViewModel(applicatio
     private val favoriteData = combine(
         repository.observeFavorites(),
         dao.observeFavoriteReleasesForClassification(),
-        dao.observeJustWatchProviderReferences(),
+        dao.observeConfirmedProviderEvidence(),
         dao.observeReleasePostponements(),
         dao.observeCatalog(AnticipatedTitlesViewModel.UPCOMING_FAVORITES)
     ) { entities, releases, references, postponements, upcoming ->
@@ -56,11 +57,11 @@ class FavoritesViewModel(application: Application) : AndroidViewModel(applicatio
     val state = combine(favoriteData, filter, settings.favoritesSort, refreshing, settings.settings) { data, selected, storedSort, busy, appSettings ->
         val entities = data[0] as List<de.anisentinel.app.data.local.AnimeEntity>
         val releases = data[1] as List<EpisodeReleaseEntity>
-        val references = data[2] as List<de.anisentinel.app.data.local.ProviderReferenceEntity>
+        val references = data[2] as List<de.anisentinel.app.data.local.ConfirmedProviderEvidenceRow>
         val postponements = data[3] as List<ReleasePostponementEntity>
         val upcoming = data[4] as List<de.anisentinel.app.data.local.AnimeEntity>
         val seasonFavoriteIds = upcoming.mapTo(mutableSetOf()) { it.id }
-        val providers = references.groupBy { it.animeId }
+        val providers = ConfirmedProviderTruth.byAnime(references)
         val releasesByAnime = releases.groupBy { it.animeId }
         val postponementsByAnime = postponements.filter { it.isActive && it.animeId != null }
             .groupBy { requireNotNull(it.animeId) }
@@ -72,7 +73,7 @@ class FavoritesViewModel(application: Application) : AndroidViewModel(applicatio
             )
             base.copy(
                 provider = de.anisentinel.app.domain.provider.ProviderVisibilityPolicy.visibleProviders(
-                    providers[entity.id].orEmpty().map { it.provider }, appSettings.disabledProviderIds
+                    providers[entity.id].orEmpty(), appSettings.disabledProviderIds
                 ).joinToString(" · "),
                 expectedReleaseAt = display?.countdownTarget?.let(Instant::ofEpochSecond) ?: base.expectedReleaseAt,
                 episode = display?.identity?.episode ?: base.episode,
@@ -85,7 +86,7 @@ class FavoritesViewModel(application: Application) : AndroidViewModel(applicatio
         }
         val all = allFavorites.filter { anime ->
             de.anisentinel.app.domain.provider.ProviderVisibilityPolicy.isAnimeVisible(
-                providers[anime.id].orEmpty().map { it.provider }, appSettings.disabledProviderIds
+                providers[anime.id].orEmpty(), appSettings.disabledProviderIds
             )
         }
         val sort = storedSort.toFavoritesSort()

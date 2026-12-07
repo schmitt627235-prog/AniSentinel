@@ -1,6 +1,7 @@
 package de.anisentinel.app.data.provider
 
 import de.anisentinel.app.data.local.*
+import android.util.Log
 import java.net.URI
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
@@ -110,6 +111,8 @@ class CrunchyrollHistoricalReleaseImporter(
         // title matching remains the safe fallback when the offer has no usable identity.
         val directSeriesId = runCatching {
             catalogClient.resolveSeries(reference = providerUrl, title = title)
+        }.onFailure { error ->
+            Log.w("AniSentinel-CatalogImport", "provider=Crunchyroll directLookup exception=${error::class.simpleName} code=${error.message?.take(80)}")
         }.getOrNull()
         val titleSeriesIds = resolveCatalogIdentities(title, titleAliases)
         // JustWatch already confirmed this provider offer for the matched work. Preserve
@@ -125,7 +128,10 @@ class CrunchyrollHistoricalReleaseImporter(
         // legitimately point at a related main series (for example a spin-off without its
         // subtitle), so it must never override or invalidate an exact provider match for
         // the primary title.
-        val primary = runCatching { catalogClient.resolveSeriesAll(title) }.getOrDefault(emptyList())
+        val primary = runCatching { catalogClient.resolveSeriesAll(title) }
+            .onFailure { error ->
+                Log.w("AniSentinel-CatalogImport", "provider=Crunchyroll primarySearch exception=${error::class.simpleName} code=${error.message?.take(80)}")
+            }.getOrDefault(emptyList())
         val aliasMatches = mutableListOf<String>()
         for (alias in aliases.filter(String::isNotBlank).distinct()) {
             if (normalizedTitle(alias) == normalizedTitle(title)) continue
@@ -203,22 +209,39 @@ class CrunchyrollHistoricalReleaseImporter(
         toEpochSecondsExclusive: Long?
     ): HistoricalImportResult {
         val prepared = mutableListOf<PreparedCatalog>()
+        val failures = mutableListOf<String>()
         val assignedSeriesIds = ConfirmedCrunchyrollCatalogPolicy.forAnime(animeId, seriesIds)
         for (seriesId in assignedSeriesIds) {
             when (val result = prepareCatalog(animeId, seriesId, fromEpochSeconds, toEpochSecondsExclusive)) {
-                is PreparedResult.Failed -> return HistoricalImportResult.Failed(result.code)
+                is PreparedResult.Failed -> failures += result.code
                 is PreparedResult.Success -> prepared += result.catalog
             }
         }
-        dao.replaceHistoricalProviderCatalogs(
-            animeId = animeId,
-            provider = "Crunchyroll",
-            releases = prepared.flatMap { it.releases },
-            references = prepared.flatMap { it.references },
-            seasons = prepared.flatMap { it.seasons }.distinctBy { it.canonicalSeasonNumber },
-            mappings = prepared.flatMap { it.mappings },
-            identities = prepared.map { it.identity }
+        if (prepared.isEmpty()) return HistoricalImportResult.Failed(
+            failures.firstOrNull() ?: "CRUNCHYROLL_CATALOG_EMPTY"
         )
+        if (failures.isEmpty()) {
+            // A complete snapshot can safely replace stale catalogues as one transaction.
+            dao.replaceHistoricalProviderCatalogs(
+                animeId = animeId,
+                provider = "Crunchyroll",
+                releases = prepared.flatMap { it.releases },
+                references = prepared.flatMap { it.references },
+                seasons = prepared.flatMap { it.seasons }.distinctBy { it.canonicalSeasonNumber },
+                mappings = prepared.flatMap { it.mappings },
+                identities = prepared.map { it.identity }
+            )
+        } else {
+            // One unresolved edition must not hide another edition's confirmed episodes
+            // or erase previously imported rows belonging to the failed edition.
+            prepared.forEach { catalog ->
+                dao.replaceHistoricalProviderSeries(
+                    animeId, "Crunchyroll", catalog.identity.seriesId,
+                    catalog.releases, catalog.references, catalog.seasons,
+                    catalog.mappings, catalog.identity
+                )
+            }
+        }
         return HistoricalImportResult.Success(
             prepared.sumOf { it.parsed }, prepared.sumOf { it.releases.size }, 0
         )

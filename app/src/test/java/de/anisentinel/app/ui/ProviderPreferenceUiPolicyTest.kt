@@ -9,6 +9,33 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ProviderPreferenceUiPolicyTest {
+    @Test fun confirmedProviderLinksOpenOfficialPagesWithoutImplyingEpisodes() {
+        val apple = reference("Apple TV Store", "https://tv.apple.com/de/movie/example/umc.cmc.example")
+            .copy(providerMarket = "DE")
+        val aniverse = reference("ANIVERSE Amazon Channel", "https://watch.amazon.de/detail?gti=example")
+            .copy(providerMarket = "DE")
+        val spoofed = reference("Apple TV", "https://tv.apple.com.evil.test/de/show/example")
+            .copy(providerMarket = "DE")
+        val foreign = reference("Netflix", "https://www.netflix.com/title/123")
+            .copy(providerMarket = "US")
+        assertEquals(
+            listOf("Apple TV", "ANIVERSE Amazon Channel"),
+            ProviderPreferenceUiPolicy.confirmedProviderLinks(listOf(apple, aniverse, spoofed, foreign))
+                .map { it.provider }
+        )
+    }
+
+    @Test fun officialDisneyCatalogCardsAreVisibleWithoutClaimingAvailability() {
+        val disney = release(1, 1, "Disney+").copy(
+            expectedAt = null, releaseStatus = "CATALOGUED",
+            metadataSource = "DISNEY_PLUS_PUBLIC_PAGE_PARTIAL"
+        )
+        assertTrue(ProviderPreferenceUiPolicy.isVisibleCatalogEpisode(disney, 100))
+        assertFalse(ProviderPreferenceUiPolicy.isVisibleCatalogEpisode(
+            disney.copy(metadataSource = "JUSTWATCH"), 100
+        ))
+    }
+
     @Test fun seasonOptionsContainOnlyConfirmedGermanMappings() {
         val mappings = listOf(
             mapping(1, "Crunchyroll", available = true),
@@ -67,6 +94,39 @@ class ProviderPreferenceUiPolicyTest {
                 "Crunchyroll", listOf(1, 2), emptyList(), emptyList()
             )
         )
+    }
+
+    @Test fun episodeProbeProvidersUseKnownReleaseCandidatesWithoutInventingCatalogRows() {
+        val current = scheduledRelease(2, 8)
+        val releases = listOf(current)
+        for (provider in listOf("Netflix", "Disney+", "ANIVERSE Amazon Channel")) {
+            assertEquals(listOf(2), ProviderPreferenceUiPolicy.seasonsForProvider(
+                provider, emptyList(), emptyList(), releases, listOf(provider)
+            ))
+            val candidates = ProviderPreferenceUiPolicy.episodeCandidatesForProviderSeason(
+                releases, 2, provider, listOf(provider)
+            )
+            assertEquals(listOf(current), candidates)
+            assertEquals(listOf(8), ProviderPreferenceUiPolicy.episodeCandidateCards(candidates).map { it.number })
+            assertTrue(ProviderPreferenceUiPolicy.releasesForProviderSeason(releases, 2, provider).isEmpty())
+        }
+    }
+
+    @Test fun automaticModeKeepsCatalogAndProbeCandidatesSeparate() {
+        val catalog = release(1, 3, "Crunchyroll")
+        val current = scheduledRelease(2, 8)
+        val releases = listOf(catalog, current)
+        val confirmed = listOf("Crunchyroll", "Netflix")
+        assertEquals(listOf(1, 2), ProviderPreferenceUiPolicy.seasonsForProvider(
+            null, emptyList(), listOf(mapping(1, "Crunchyroll", true)), releases, confirmed
+        ))
+        assertEquals(listOf(catalog), ProviderPreferenceUiPolicy.releasesForProviderSeason(releases, 1, null))
+        assertEquals(listOf(current), ProviderPreferenceUiPolicy.episodeCandidatesForProviderSeason(
+            releases, 2, null, confirmed
+        ))
+        assertTrue(ProviderPreferenceUiPolicy.episodeCandidatesForProviderSeason(
+            releases, 2, "Crunchyroll", confirmed
+        ).isEmpty())
     }
 
     @Test fun selectedCrunchyrollUsesMappingsAndHistoricalRowsWithoutLosingASeason() {
@@ -188,6 +248,21 @@ class ProviderPreferenceUiPolicyTest {
         assertEquals(2, ProviderPreferenceUiPolicy.catalogSeasonsForProvider("Crunchyroll", mappings).size)
         assertEquals("Apple TV", ProviderPreferenceUiPolicy.selectableReference("Apple TV Store"))
         assertEquals(null, ProviderPreferenceUiPolicy.selectableReference("Apple TV+"))
+    }
+
+    @Test fun aniverseCatalogIsVisibleInManualAndAutomaticModesWithoutUsingCrunchyrollRows() {
+        val mapping = mapping(1, "ANIVERSE Amazon Channel", true, catalogId = "prime-season")
+        val aniverse = release(1, 1, "ANIVERSE Amazon Channel", "prime-season")
+            .copy(expectedAt = null, metadataSource = "ANIVERSE_PUBLIC_PAGE_PARTIAL", releaseStatus = "CATALOGUED")
+        val crunchyroll = release(1, 1, "Crunchyroll", "crunchyroll-season")
+        assertEquals(listOf(1), ProviderPreferenceUiPolicy.seasonsForProvider(
+            "ANIVERSE Amazon Channel", emptyList(), listOf(mapping), listOf(aniverse, crunchyroll)
+        ))
+        assertEquals(listOf(aniverse), ProviderPreferenceUiPolicy.releasesForProviderSeason(
+            listOf(aniverse, crunchyroll), 1, "ANIVERSE Amazon Channel"
+        ))
+        assertEquals(1, ProviderPreferenceUiPolicy.automaticUnionSeasons(listOf(mapping)).size)
+        assertEquals(true, ProviderPreferenceUiPolicy.isVisibleCatalogEpisode(aniverse, 0))
     }
 
     @Test fun conanEpisodeCollisionIsScopedByCatalogIdentity() {
